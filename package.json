@@ -1,0 +1,46 @@
+{
+  "name": "opencode-model-fallback",
+  "version": "1.0.0",
+  "description": "Tiered, purpose-aware model fallback plugin for OpenCode V2 with manual-choice preservation.",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test",
+    "typecheck": "tsc --noEmit",
+    "check": "npm run typecheck && npm test"
+  },
+  "dependencies": {
+    "@opencode/plugin": "^2.6.7"
+  },
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "model-fallback",
+    "fallback-chain",
+    "llm",
+    "ai"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Aftabatcoding/opencode-model-fallback.git"
+  },
+  "homepage": "https://github.com/Aftabatcoding/opencode-model-fallback#readme",
+  "bugs": {
+    "url": "https://github.com/Aftabatcoding/opencode-model-fallback/issues"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "^7.1.2"
+  }
+}
