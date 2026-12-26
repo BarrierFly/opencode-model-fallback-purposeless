@@ -2,22 +2,26 @@
 
 Model fallback chains for **OpenCode V2** with session-wide model switching.
 
-When a model call fails and OpenCode can no longer retry, the plugin moves the session tree to the next model in your fallback chain and continues the task automatically.
+When a model call fails, the plugin intercepts the failure inside OpenCode's `retry` hook, moves the session tree to the next model in your fallback chain, and lets OpenCode retry the same step with the same context.
 
 ## How fallback works
 
-- **Terminal failures only** — the plugin listens for `session.execution.failed` events whose error type starts with `provider.` (for example `provider.rate-limit`, `provider.no-route`, `provider.content-filter`). Tool, permission, abort, compaction, output-limit and empty-response failures are ignored, as are user interrupts (`session.execution.interrupted`).
-- **Retries are untouched** — OpenCode retries as it normally would. The plugin observes the `retry` hook only to track which model a session is actually using; it never changes the retry decision.
+- **Intercepted in the retry hook** — the plugin handles model-call failures as they enter the `retry` hook, before OpenCode gives up. The conversation is untouched: OpenCode retries the same step with the same messages, tools and system prompt.
+- **Same context, new model** — after switching the session's model the plugin sets the retry decision to `{ retry: true, delay: 0 }`, so OpenCode immediately retries the step on the new model instead of ending the run.
+- **Native retries first** — when OpenCode would still retry on its own, the plugin leaves that retry alone. It reserves one retry slot for every remaining fallback model in the chain and switches on the last reserved slot, so a multi-step chain can walk from model to model. Failures OpenCode will not retry (non-retryable errors or its timeout limit) switch immediately.
+- **Ten retry slots** — OpenCode 2.6.x's general retry policy retries a failed model call at most 10 times, so the hook sees attempt numbers 2 through 11 for those errors. The plugin uses that budget to reserve slots; errors with a longer retry window (such as unreachable hosts) still switch when the reserved attempt threshold is reached. A chain can reserve at most 10 further models, so a chain with more than 10 models after the failed one cannot be guaranteed to reach every entry.
+- **Not every failure reaches the hook** — OpenCode rejects some failures before scheduling a retry (for example TLS certificate failures), so those never enter the `retry` hook and are left to OpenCode.
+- **Provider failures only** — only errors whose type starts with `provider.` (for example `provider.rate-limit`, `provider.no-route`, `provider.content-filter`) are handled. Tool, permission, abort, compaction, output-limit and empty-response failures are ignored, as are user aborts.
 - **Chains** — `fallbacks` is an array of chains. Each chain is an ordered array of model references.
 - **Next entry only** — when a model fails, the candidate is the entry immediately after the failed model in its chain. The plugin never skips past an entry: if the next entry is unavailable, invalid or cooling down, there is no fallback.
 - **Last entry** — a model in the final position of a chain produces no fallback.
-- **Conflicts** — if the same failed model appears in non-final positions with different next entries, the result is ambiguous and no switch happens. A warning listing the failed model, the competing candidates and their source chains is written to stderr.
+- **Conflicts** — if the same failed model appears in non-final positions with different next entries, the result is ambiguous and no switch happens. A warning listing the failed model, the competing candidates and their source chains is written to stderr, once per session/model/reason so retry storms do not flood the log.
 - **Invalid markers** — `""` (or whitespace), `"null"`, `"fail"` and `"break"` (trimmed, case-insensitive) mean "no model". Used as a next entry they stop fallback at that position. Other malformed references are also treated as "no model" and reported when the plugin loads. All invalid entries count as a single "no model" candidate for conflict detection, so they conflict with any valid model but not with each other.
-- **Availability** — the next entry must be listed by OpenCode, enabled, expose the requested `#variant` if one is pinned, and not be cooling down. A failed model enters cooldown for `cooldownMs`.
+- **Availability** — the next entry must be listed by OpenCode, enabled, expose the requested `#variant` if one is pinned, and not be cooling down. A model enters cooldown for `cooldownMs` only when a switch actually happens; native retries never cool a model down.
 - **Session tree** — the plugin starts at the failed session, walks up to the root session and collects the root plus all of its descendants (the main agent and every subagent). Archived sessions are skipped.
 - **Working vs. designated model** — a session's *working* model is the one used by its most recent request/step. Its *designated* model is its explicit session model, falling back to its agent's configured model, then to the working model. A session is switched only when both its working and designated models equal the failed model, so a model you picked manually is never overwritten. An idle session with no tracked working model is treated as using its designated model.
-- **Automatic continuation** — after switching, the failed session receives a synthetic "Continue the previous task." input so the next request uses the new model. Continuation is skipped if the failed session was not switched and its designated model is not already the target model.
-- **Resilient** — failures of optional OpenCode APIs are caught and logged; they never crash the plugin or stop event processing.
+- **Failed session retry** — only when the failed session is actually switched, or its designated model already equals the target, does the plugin force `{ retry: true, delay: 0 }`. Other switched sessions simply use the new model on their next request.
+- **Resilient** — failures of optional OpenCode APIs are caught and logged; they never crash the plugin. If the event API is unavailable, working-model tracking is limited but the retry hook still performs fallback.
 
 ## Install locally
 
@@ -115,6 +119,12 @@ Install the dependencies listed in `package.json` with your package manager, the
 
 ```powershell
 node --test
+```
+
+Type checking uses the local TypeScript compiler:
+
+```powershell
+node node_modules/typescript/bin/tsc --noEmit
 ```
 
 ## License

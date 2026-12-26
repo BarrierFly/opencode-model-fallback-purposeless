@@ -138,6 +138,45 @@ export function resolveFallback(
   return { kind: "model", ref: only.entry.ref, candidates }
 }
 
+/**
+ * Maximum number of fallback steps the `retry` hook can hand out. OpenCode
+ * 2.6.x retries a failed model call at most 10 times (hook attempts 2..11), so
+ * each remaining fallback model needs one reserved retry slot.
+ */
+export const MAX_FALLBACK_SLOTS = 10
+
+/**
+ * Number of usable fallback steps that follow `failed` across all chains.
+ *
+ * Starting from `failed`, repeatedly resolve the next model and keep walking
+ * while the resolution yields a different, not-yet-seen model. Conflicts,
+ * invalid markers, final positions and self-references all stop the walk.
+ * The result is capped at `max` steps.
+ */
+export function fallbackDepth(
+  fallbacks: readonly FallbackChain[],
+  failed: ModelRef,
+  max: number = MAX_FALLBACK_SLOTS,
+): number {
+  const limit = Number.isFinite(max) ? Math.max(0, Math.floor(max)) : 0
+  const seen = new Set<string>([candidateKey(failed)])
+  let current = failed
+  let depth = 0
+
+  while (depth < limit) {
+    const resolution = resolveFallback(fallbacks, current)
+    if (resolution.kind !== "model") break
+    if (sameRef(resolution.ref, current)) break
+    const key = candidateKey(resolution.ref)
+    if (seen.has(key)) break
+    seen.add(key)
+    current = resolution.ref
+    depth += 1
+  }
+
+  return depth
+}
+
 function candidateKey(ref: ModelRef): string {
   return `${ref.providerID}/${ref.id}#${ref.variant ?? "default"}`
 }

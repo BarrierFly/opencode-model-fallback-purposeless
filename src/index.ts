@@ -5,20 +5,24 @@
  *
  * Behaviour summary:
  * - `fallbacks` is a list of chains (ordered model references).
- * - When a model call fails terminally (OpenCode has already given up retrying),
- *   the plugin finds the entry that immediately follows the failed model in
- *   every chain and switches the session tree to it.
+ * - The plugin intercepts model-call failures inside the `retry` hook, before
+ *   OpenCode gives up, and switches the session tree to the next model in the
+ *   chain. No synthetic "continue" message is ever sent: OpenCode retries the
+ *   same step with the same context (messages/tools/system) on the new model.
  * - A failed model must be in a non-final position of a chain; the next entry is
  *   never skipped, so an unavailable/invalid entry blocks fallback instead of
  *   jumping past it.
  * - If the same failed model maps to more than one distinct next entry across
  *   chains/positions, the fallback is considered ambiguous and no switch occurs.
- * - Retry decisions are never modified; the retry hook only observes.
+ * - Retryable failures are first left to OpenCode's native retry. The plugin
+ *   reserves one retry slot for every remaining fallback model and switches on
+ *   the last reserved slot; non-retryable failures switch immediately.
+ * - When a switch happens for the failed session, `event.decision` becomes
+ *   `{ retry: true, delay: 0 }` so the same step is retried with the new model.
  * - The whole session tree (root + descendants) is switched, but only for
  *   sessions whose working and designated models both equal the failed model.
- * - Recently failed models are cooled down for `cooldownMs` (default 5 min).
- * - The failed session is nudged with a synthetic "continue" input so the new
- *   model takes effect on the next request.
+ * - Recently failed models are cooled down for `cooldownMs` (default 5 min),
+ *   but only when a switch actually happens.
  */
 
 import { Plugin } from "@opencode/plugin"
@@ -26,6 +30,8 @@ import { Plugin } from "@opencode/plugin"
 import { resolveConfig, type ModelRef } from "./config.ts"
 import {
   Cooldowns,
+  MAX_FALLBACK_SLOTS,
+  fallbackDepth,
   formatRef,
   isAvailable,
   isUserAbort,
@@ -55,6 +61,13 @@ interface SessionLike {
 const SESSION_PAGE_LIMIT = 100
 const MAX_SESSION_PAGES = 1000
 
+/**
+ * OpenCode 2.6.x retries a failed model call up to 10 times, so the `retry`
+ * hook sees attempt numbers 2..11. Each remaining fallback model needs one of
+ * those slots, which caps the number of usable fallback steps at 10.
+ */
+const MAX_ATTEMPT = 11
+
 export default Plugin.define({
   id: "model-fallback",
 
@@ -67,10 +80,18 @@ export default Plugin.define({
 
     const cooldowns = new Cooldowns(config.cooldownMs)
     const workingModels = new Map<string, ModelRef>()
+    const warned = new Set<string>()
     const controller = new AbortController()
 
     let retryRegistration: Disposable | undefined
     let eventLoop: Promise<void> | undefined
+
+    /** Warn once per session/model/reason so retry storms do not spam stderr. */
+    function warnOnce(key: string, message: string): void {
+      if (warned.has(key)) return
+      warned.add(key)
+      console.error(message)
+    }
 
     // ---------------------------------------------------------------------
     // OpenCode API helpers (all optional calls are guarded).
@@ -232,33 +253,39 @@ export default Plugin.define({
     }
 
     // ---------------------------------------------------------------------
-    // Core: handle a terminal model-call failure.
+    // Core: intercept a model-call failure inside the retry hook.
     // ---------------------------------------------------------------------
-    async function handleExecutionFailed(sessionID: string, error: unknown): Promise<void> {
+    async function handleRetry(event: any): Promise<void> {
+      if (!isRecord(event)) return
+      const sessionID = typeof event.sessionID === "string" ? event.sessionID : ""
+      if (!sessionID) return
+
+      const failed = toRef(event.model)
+      if (!failed) return
+      workingModels.set(sessionID, failed)
+
+      const error = event.error
       if (!isModelCallFailure(error) || isUserAbort(error)) return
 
+      const decision = event.decision
+      const openCodeWillRetry = isRecord(decision) && decision.retry === true
+
       const now = Date.now()
-      const failed = await resolveFailedModel(sessionID)
-      if (!failed) {
-        console.error(`model-fallback: could not determine the failed model for session ${sessionID}`)
-        return
-      }
-
-      cooldowns.markFailed(failed, now)
-
       const resolution = resolveFallback(config.fallbacks, failed)
 
       if (resolution.kind === "none") return
 
       if (resolution.kind === "conflict") {
-        console.error(
+        warnOnce(
+          `conflict|${sessionID}|${formatRef(failed)}`,
           `model-fallback: ${formatRef(failed)} has conflicting fallbacks: ${describeCandidates(resolution.candidates)}`,
         )
         return
       }
 
       if (resolution.kind === "invalid") {
-        console.error(
+        warnOnce(
+          `invalid|${sessionID}|${formatRef(failed)}`,
           `model-fallback: the fallback for ${formatRef(failed)} is not a usable model (${describeCandidates(resolution.candidates)}); not switching`,
         )
         return
@@ -267,15 +294,26 @@ export default Plugin.define({
       const target = resolution.ref
       if (sameRef(target, failed)) return
 
+      if (openCodeWillRetry) {
+        // Reserve one retry slot per remaining fallback model. Native retries
+        // run first; the switch happens on the last reserved slot.
+        const depth = Math.min(Math.max(fallbackDepth(config.fallbacks, failed), 1), MAX_FALLBACK_SLOTS)
+        const attempt =
+          typeof event.attempt === "number" && Number.isFinite(event.attempt) ? event.attempt : 1
+        if (attempt < MAX_ATTEMPT + 1 - depth) return
+      }
+
       const available = await listAvailable()
       if (!isAvailable(target, available)) {
-        console.error(
+        warnOnce(
+          `unavailable|${sessionID}|${formatRef(failed)}|${formatRef(target)}`,
           `model-fallback: no available fallback model for ${formatRef(failed)}; ${formatRef(target)} is unavailable`,
         )
         return
       }
       if (cooldowns.isCooling(target, now)) {
-        console.error(
+        warnOnce(
+          `cooling|${sessionID}|${formatRef(failed)}|${formatRef(target)}`,
           `model-fallback: no available fallback model for ${formatRef(failed)}; ${formatRef(target)} is cooling down`,
         )
         return
@@ -311,59 +349,32 @@ export default Plugin.define({
         }
       }
 
+      // Only cool the failed model down once a switch really happened; native
+      // retries before that must not poison the chain.
+      if (switched.size > 0) cooldowns.markFailed(failed, now)
+
       if (!tree.containsFailed) return
       if (!failedSessionBefore || failedSessionBefore.time?.archived) return
 
-      const shouldContinue =
+      const shouldForceRetry =
         switched.has(sessionID) ||
         (failedDesignatedBefore !== undefined && sameRef(failedDesignatedBefore, target))
-      if (!shouldContinue) return
+      if (!shouldForceRetry) return
 
-      try {
-        await ctx.session.synthetic({
-          sessionID,
-          text: "Continue the previous task.",
-          description: "Model fallback continuation",
-          metadata: {
-            source: "model-fallback",
-            from: formatRef(failed),
-            to: formatRef(target),
-          },
-        })
-      } catch (syntheticError) {
-        console.error(
-          `model-fallback: failed to continue session ${sessionID} after fallback: ${describeError(syntheticError)}`,
-        )
-      }
-    }
-
-    async function resolveFailedModel(sessionID: string): Promise<ModelRef | undefined> {
-      const tracked = workingModels.get(sessionID)
-      if (tracked) return tracked
-
-      const session = await getSession(sessionID)
-      const sessionModel = toRef(session?.model)
-      if (sessionModel) return sessionModel
-
-      if (session) {
-        const agentModels = await loadAgentModels()
-        return designatedModel(session, agentModels)
-      }
-      return undefined
+      event.decision = { retry: true, delay: 0 }
     }
 
     // ---------------------------------------------------------------------
-    // Observer-only retry hook: track the working model, never change decision.
+    // Retry hook: intercept failures and decide whether to switch models.
     // ---------------------------------------------------------------------
     if (typeof ctx?.session?.hook === "function") {
       try {
-        const registration = await ctx.session.hook("retry", (event: any) => {
-          if (!event || isUserAbort(event.error)) return
-          const sessionID = typeof event.sessionID === "string" ? event.sessionID : ""
-          if (!sessionID) return
-          const current = toRef(event.model)
-          if (current) workingModels.set(sessionID, current)
-          // Intentionally do not touch event.decision.
+        const registration = await ctx.session.hook("retry", async (event: any) => {
+          try {
+            await handleRetry(event)
+          } catch (error) {
+            console.error(`model-fallback: fallback handling failed: ${describeError(error)}`)
+          }
         })
         if (registration) retryRegistration = registration
       } catch (error) {
@@ -372,15 +383,10 @@ export default Plugin.define({
     }
 
     // ---------------------------------------------------------------------
-    // Event subscription (terminal failures, step tracking).
+    // Event subscription: working-model tracking only.
     // ---------------------------------------------------------------------
     if (typeof ctx?.event?.subscribe === "function") {
-      const eventTypes = [
-        "session.step.started",
-        "session.model.selected",
-        "session.execution.failed",
-        "session.execution.interrupted",
-      ] as const
+      const eventTypes = ["session.step.started", "session.deleted"] as const
 
       let iterator: AsyncIterable<unknown> | undefined
       try {
@@ -409,7 +415,7 @@ export default Plugin.define({
         })()
       }
     } else {
-      console.error("model-fallback: event API unavailable; fallback disabled")
+      console.error("model-fallback: event API unavailable; working model tracking is limited")
     }
 
     async function handleEvent(event: any): Promise<void> {
@@ -437,16 +443,9 @@ export default Plugin.define({
           if (ref) workingModels.set(sessionID, ref)
           return
         }
-        case "session.execution.failed": {
-          try {
-            await handleExecutionFailed(sessionID, data.error)
-          } catch (error) {
-            console.error(`model-fallback: fallback handling failed: ${describeError(error)}`)
-          }
+        case "session.deleted":
+          workingModels.delete(sessionID)
           return
-        }
-        case "session.execution.interrupted":
-        case "session.model.selected":
         default:
           return
       }
