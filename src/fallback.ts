@@ -1,16 +1,28 @@
 /**
- * Pure fallback engine helpers: model matching, availability, pick selection,
- * cooldowns and abort detection. No OpenCode runtime APIs are imported here so
- * the logic can be unit tested in plain Node.
+ * Pure fallback engine helpers: model matching, availability, fallback
+ * resolution, cooldowns and abort detection. No OpenCode runtime APIs are
+ * imported here so the logic can be unit tested in plain Node.
  */
 
-import type { ChainEntry, ModelRef } from "./config.ts"
+import type { ChainEntry, FallbackChain, ModelRef } from "./config.ts"
 
 export function matches(ref: ModelRef, model: ModelRef): boolean {
   return (
     ref.providerID === model.providerID &&
     ref.id === model.id &&
-    (!ref.variant || ref.variant === model.variant)
+    (!ref.variant || (ref.variant ?? "default") === (model.variant ?? "default"))
+  )
+}
+
+/**
+ * Exact reference identity, including the variant. An unset variant and the
+ * explicit `"default"` variant are the same selection, matching OpenCode.
+ */
+export function sameRef(a: ModelRef, b: ModelRef): boolean {
+  return (
+    a.providerID === b.providerID &&
+    a.id === b.id &&
+    (a.variant ?? "default") === (b.variant ?? "default")
   )
 }
 
@@ -53,7 +65,7 @@ export function isAvailable(ref: ModelRef, available: readonly unknown[]): boole
   })
   if (!isRecord(model)) return false
   if (model.enabled === false) return false
-  if (!ref.variant) return true
+  if (!ref.variant || ref.variant === "default") return true
 
   const variants = Array.isArray(model.variants) ? model.variants : []
   return variants.some((variant) => {
@@ -62,32 +74,77 @@ export function isAvailable(ref: ModelRef, available: readonly unknown[]): boole
   })
 }
 
-/**
- * Find the first entry strictly after the failed model's position that is not
- * cooling down and is currently available.
- */
-export function pickNextEntry(
-  chain: readonly ChainEntry[],
-  failed: ModelRef,
-  available: readonly unknown[],
-  cooldowns: Cooldowns,
-  now: number,
-): ChainEntry | undefined {
-  const index = chain.findIndex((entry) => matches(entry.ref, failed))
-  if (index === -1) return undefined
-
-  return chain.slice(index + 1).find((entry) => {
-    if (matches(entry.ref, failed)) return false
-    if (cooldowns.isCooling(entry.ref, now)) return false
-    return isAvailable(entry.ref, available)
-  })
+export interface FallbackCandidate {
+  /** Zero-based index of the chain that produced this candidate. */
+  chainIndex: number
+  /** Index of the failed model inside its chain. */
+  position: number
+  /** The entry that immediately follows the failed model. */
+  entry: ChainEntry
+  /** Human-readable text used in warnings. */
+  display: string
 }
 
-export function firstAvailableEntry(
-  chain: readonly ChainEntry[],
-  available: readonly unknown[],
-): ChainEntry | undefined {
-  return chain.find((entry) => isAvailable(entry.ref, available))
+export type ResolveFallbackResult =
+  | { kind: "none" }
+  | { kind: "invalid"; candidates: FallbackCandidate[] }
+  | { kind: "conflict"; candidates: FallbackCandidate[] }
+  | { kind: "model"; ref: ModelRef; candidates: FallbackCandidate[] }
+
+/**
+ * Resolve the next model for `failed` across all chains.
+ *
+ * Only non-final occurrences of `failed` in a chain contribute a candidate:
+ * the entry immediately after the occurrence. Candidates are de-duplicated;
+ * every invalid entry collapses into a single "no model" candidate, so an
+ * invalid entry conflicts with any valid model but not with other invalid
+ * entries. More than one distinct candidate is a conflict.
+ */
+export function resolveFallback(
+  fallbacks: readonly FallbackChain[],
+  failed: ModelRef,
+): ResolveFallbackResult {
+  const candidates: FallbackCandidate[] = []
+
+  fallbacks.forEach((chain, chainIndex) => {
+    for (let position = 0; position < chain.length - 1; position += 1) {
+      const entry = chain[position]
+      if (!entry || entry.kind !== "model") continue
+      if (!matches(entry.ref, failed)) continue
+
+      const next = chain[position + 1]
+      if (!next) continue
+      candidates.push({
+        chainIndex,
+        position,
+        entry: next,
+        display: entryDisplay(next),
+      })
+    }
+  })
+
+  if (candidates.length === 0) return { kind: "none" }
+
+  const unique = new Map<string, FallbackCandidate>()
+  for (const candidate of candidates) {
+    const key = candidate.entry.kind === "model" ? `model:${candidateKey(candidate.entry.ref)}` : "no-model"
+    if (!unique.has(key)) unique.set(key, candidate)
+  }
+
+  if (unique.size > 1) return { kind: "conflict", candidates }
+
+  const [only] = unique.values()
+  if (!only || only.entry.kind === "invalid") return { kind: "invalid", candidates }
+  return { kind: "model", ref: only.entry.ref, candidates }
+}
+
+function candidateKey(ref: ModelRef): string {
+  return `${ref.providerID}/${ref.id}#${ref.variant ?? "default"}`
+}
+
+function entryDisplay(entry: ChainEntry): string {
+  if (entry.kind === "model") return formatRef(entry.ref)
+  return JSON.stringify(entry.raw)
 }
 
 export class Cooldowns {
