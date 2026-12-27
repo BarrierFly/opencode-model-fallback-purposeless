@@ -1,8 +1,8 @@
 # opencode-model-fallback
 
-Model fallback chains for **OpenCode V2** with session-wide model switching.
+Model fallback chains for **OpenCode V2** with failure-aware agent/session model switching.
 
-When a model call fails, the plugin intercepts the failure inside OpenCode's `retry` hook, moves the session tree to the next model in your fallback chain, and lets OpenCode retry the same step with the same context.
+When a model call fails, the plugin intercepts the failure inside OpenCode's `retry` hook, classifies why the current model cannot continue, and moves either just the failed agent or the whole session tree to the next model in your fallback chain. OpenCode then retries the same step with the same context.
 
 ## How fallback works
 
@@ -12,16 +12,26 @@ When a model call fails, the plugin intercepts the failure inside OpenCode's `re
 - **Ten retry slots** — OpenCode 2.6.x's general retry policy retries a failed model call at most 10 times, so the hook sees attempt numbers 2 through 11 for those errors. The plugin uses that budget to reserve slots; errors with a longer retry window (such as unreachable hosts) still switch when the reserved attempt threshold is reached. A chain can reserve at most 10 further models, so a chain with more than 10 models after the failed one cannot be guaranteed to reach every entry.
 - **Not every failure reaches the hook** — OpenCode rejects some failures before scheduling a retry (for example TLS certificate failures), so those never enter the `retry` hook and are left to OpenCode.
 - **Provider failures only** — only errors whose type starts with `provider.` (for example `provider.rate-limit`, `provider.no-route`, `provider.content-filter`) are handled. Tool, permission, abort, compaction, output-limit and empty-response failures are ignored, as are user aborts.
+- **Failure scope** — the provider error type decides how wide the switch is. Request/context-local failures (`provider.rate-limit`, `provider.content-filter`, `provider.invalid-request`, `provider.invalid-output`, `provider.timeout`) switch only the failed agent's session. Provider-wide failures (`provider.no-route`, `provider.transport`, `provider.auth`, `provider.quota`, `provider.free-limit`, `provider.chatgpt-limit`, `provider.go-limit`, `provider.budget-limit`, `provider.model-budget-limit`, `provider.internal`, `provider.unsupported-operation`, `provider.unknown`, `provider.error`) switch the whole session tree. Unknown `provider.*` types default to the provider-wide scope.
 - **Chains** — `fallbacks` is an array of chains. Each chain is an ordered array of model references.
 - **Next entry only** — when a model fails, the candidate is the entry immediately after the failed model in its chain. The plugin never skips past an entry: if the next entry is unavailable, invalid or cooling down, there is no fallback.
 - **Last entry** — a model in the final position of a chain produces no fallback.
 - **Conflicts** — if the same failed model appears in non-final positions with different next entries, the result is ambiguous and no switch happens. A warning listing the failed model, the competing candidates and their source chains is written to stderr, once per session/model/reason so retry storms do not flood the log.
 - **Invalid markers** — `""` (or whitespace), `"null"`, `"fail"` and `"break"` (trimmed, case-insensitive) mean "no model". Used as a next entry they stop fallback at that position. Other malformed references are also treated as "no model" and reported when the plugin loads. All invalid entries count as a single "no model" candidate for conflict detection, so they conflict with any valid model but not with each other.
 - **Availability** — the next entry must be listed by OpenCode, enabled, expose the requested `#variant` if one is pinned, and not be cooling down. A model enters cooldown for `cooldownMs` only when a switch actually happens; native retries never cool a model down.
-- **Session tree** — the plugin starts at the failed session, walks up to the root session and collects the root plus all of its descendants (the main agent and every subagent). Archived sessions are skipped.
+- **Session tree** — for provider-wide failures the plugin starts at the failed session, walks up to the root session and collects the root plus all of its descendants (the main agent and every subagent). Archived sessions are skipped. For request/context-local failures only the failed session is considered; the session tree is not listed and other agents keep their models.
 - **Working vs. designated model** — a session's *working* model is the one used by its most recent request/step. Its *designated* model is its explicit session model, falling back to its agent's configured model, then to the working model. A session is switched only when both its working and designated models equal the failed model, so a model you picked manually is never overwritten. An idle session with no tracked working model is treated as using its designated model.
 - **Failed session retry** — only when the failed session is actually switched, or its designated model already equals the target, does the plugin force `{ retry: true, delay: 0 }`. Other switched sessions simply use the new model on their next request.
 - **Resilient** — failures of optional OpenCode APIs are caught and logged; they never crash the plugin. If the event API is unavailable, working-model tracking is limited but the retry hook still performs fallback.
+
+### Failure scope
+
+| Scope | Provider error types | What is switched |
+| --- | --- | --- |
+| Local (failed agent only) | `provider.rate-limit`, `provider.content-filter`, `provider.invalid-request`, `provider.invalid-output`, `provider.timeout` | Only the session of the agent that hit the failure. Other agents in the session tree keep their models. |
+| Global (whole session tree) | `provider.no-route`, `provider.transport`, `provider.auth`, `provider.quota`, `provider.free-limit`, `provider.chatgpt-limit`, `provider.go-limit`, `provider.budget-limit`, `provider.model-budget-limit`, `provider.internal`, `provider.unsupported-operation`, `provider.unknown`, `provider.error` | Every non-archived session in the failed session's tree whose working and designated models both equal the failed model. |
+
+Local failures are typically caused by the current request or context (a rate limit, a content-policy block, context overflow, an invalid or truncated response, a request timeout). Global failures mean the provider or model itself is unusable (cannot connect, authentication, quota, provider-internal errors). Any `provider.*` type not listed above is treated as global, so new OpenCode error types keep the previous, wider recovery behaviour.
 
 ## Install locally
 

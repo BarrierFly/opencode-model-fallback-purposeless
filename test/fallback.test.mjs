@@ -6,6 +6,7 @@ import { resolveConfig, isInvalidModelMarker } from "../src/config.ts"
 import {
   MAX_FALLBACK_SLOTS,
   fallbackDepth,
+  failureScope,
   resolveFallback,
   sameRef,
 } from "../src/fallback.ts"
@@ -33,6 +34,9 @@ const DEFAULT_AVAILABLE = [
   "x/one",
   "x/two",
 ]
+
+const LOCAL_ERROR = { type: "provider.rate-limit", message: "429" }
+const GLOBAL_ERROR = { type: "provider.no-route", message: "no route to provider" }
 
 function ref(value) {
   const slash = value.indexOf("/")
@@ -271,7 +275,7 @@ async function createHarness(options = {}, testOptions = {}) {
       sessionID: "s1",
       agent: "build",
       model: ref("a/one"),
-      error: { type: "provider.rate-limit", message: "429" },
+      error: LOCAL_ERROR,
       attempt: 2,
       decision: { retry: true, delay: 250 },
       ...overrides,
@@ -433,6 +437,46 @@ test("sameRef treats variants as part of the identity", () => {
   assert.equal(sameRef({ ...base, variant: "high" }, { ...base, variant: "high" }), true)
   assert.equal(sameRef({ ...base, variant: "high" }, { ...base, variant: "low" }), false)
   assert.equal(sameRef(base, { providerID: "b", id: "one" }), false)
+})
+
+test("failureScope classifies request/context-local provider failures", () => {
+  for (const type of [
+    "provider.rate-limit",
+    "provider.content-filter",
+    "provider.invalid-request",
+    "provider.invalid-output",
+    "provider.timeout",
+  ]) {
+    assert.equal(failureScope({ type, message: "local" }), "local", type)
+  }
+})
+
+test("failureScope classifies provider-wide failures as global", () => {
+  for (const type of [
+    "provider.no-route",
+    "provider.transport",
+    "provider.auth",
+    "provider.quota",
+    "provider.free-limit",
+    "provider.chatgpt-limit",
+    "provider.go-limit",
+    "provider.budget-limit",
+    "provider.model-budget-limit",
+    "provider.internal",
+    "provider.unsupported-operation",
+    "provider.unknown",
+    "provider.error",
+  ]) {
+    assert.equal(failureScope({ type, message: "global" }), "global", type)
+  }
+})
+
+test("failureScope defaults to global for unknown or malformed errors", () => {
+  assert.equal(failureScope({ type: "provider.some-future-error", message: "?" }), "global")
+  assert.equal(failureScope({ type: "tool.execution", message: "?" }), "global")
+  assert.equal(failureScope({}), "global")
+  assert.equal(failureScope(null), "global")
+  assert.equal(failureScope("provider.rate-limit"), "global")
 })
 
 test("resolveFallback returns none when the failed model is last or absent", () => {
@@ -911,7 +955,7 @@ test("root and child sessions whose working and designated models both match are
   await h.step("r1", ref("a/one"))
   await h.step("c1", ref("a/one"))
 
-  const event = await h.retry({ sessionID: "c1", attempt: 11 })
+  const event = await h.retry({ sessionID: "c1", attempt: 11, error: GLOBAL_ERROR })
 
   assert.deepEqual(event.decision, { retry: true, delay: 0 })
   assert.deepEqual(
@@ -919,6 +963,172 @@ test("root and child sessions whose working and designated models both match are
     ["c1", "r1"],
   )
   assert.equal(h.synthetic.length, 0)
+})
+
+test("a global non-retryable failure switches the whole session tree immediately", async () => {
+  const h = await createHarness(
+    { fallbacks: [["a/one", "a/two"]] },
+    { sessions: [{ id: "r1" }, { id: "c1", parentID: "r1" }] },
+  )
+
+  await h.step("r1", ref("a/one"))
+  await h.step("c1", ref("a/one"))
+
+  const event = await h.retry({
+    sessionID: "c1",
+    attempt: 2,
+    decision: { retry: false },
+    error: { type: "provider.internal", message: "500" },
+  })
+
+  assert.deepEqual(event.decision, { retry: true, delay: 0 })
+  assert.deepEqual(
+    h.switched.map((item) => item.sessionID).sort(),
+    ["c1", "r1"],
+  )
+})
+
+test("a local failure on the root agent leaves subagents alone", async () => {
+  const h = await createHarness(
+    { fallbacks: [["a/one", "a/two"]] },
+    { sessions: [{ id: "r1" }, { id: "c1", parentID: "r1" }] },
+  )
+
+  await h.step("r1", ref("a/one"))
+  await h.step("c1", ref("a/one"))
+
+  const event = await h.retry({ sessionID: "r1", decision: { retry: false }, error: LOCAL_ERROR })
+
+  assert.deepEqual(event.decision, { retry: true, delay: 0 })
+  assert.deepEqual(h.switched, [{ sessionID: "r1", model: ref("a/two") }])
+})
+
+test("a rate-limited failed session switches only itself, not the rest of the session tree", async () => {
+  const h = await createHarness(
+    { fallbacks: [["a/one", "a/two"]] },
+    { sessions: [{ id: "r1" }, { id: "c1", parentID: "r1" }] },
+  )
+
+  await h.step("r1", ref("a/one"))
+  await h.step("c1", ref("a/one"))
+
+  const event = await h.retry({ sessionID: "c1", attempt: 11, error: LOCAL_ERROR })
+
+  assert.deepEqual(event.decision, { retry: true, delay: 0 })
+  assert.deepEqual(h.switched, [{ sessionID: "c1", model: ref("a/two") }])
+  assert.equal(h.synthetic.length, 0)
+})
+
+test("every local failure type switches only the failed session", async () => {
+  const localErrors = [
+    { type: "provider.rate-limit", message: "429" },
+    { type: "provider.content-filter", message: "blocked by policy" },
+    { type: "provider.invalid-request", message: "context overflow" },
+    { type: "provider.invalid-output", message: "invalid output" },
+    { type: "provider.timeout", message: "request timed out" },
+  ]
+
+  for (const error of localErrors) {
+    const h = await createHarness(
+      { fallbacks: [["a/one", "a/two"]] },
+      { sessions: [{ id: "r1" }, { id: "c1", parentID: "r1" }] },
+    )
+
+    await h.step("r1", ref("a/one"))
+    await h.step("c1", ref("a/one"))
+
+    const event = await h.retry({ sessionID: "c1", decision: { retry: false }, error })
+
+    assert.deepEqual(event.decision, { retry: true, delay: 0 }, error.type)
+    assert.deepEqual(
+      h.switched,
+      [{ sessionID: "c1", model: ref("a/two") }],
+      `${error.type} must only switch the failed session`,
+    )
+  }
+})
+
+test("a local failure with a session.get failure is caught and does not switch", async () => {
+  const h = await createHarness(
+    { fallbacks: [["a/one", "a/two"]] },
+    { getError: "session get failed", sessions: [{ id: "s1" }] },
+  )
+
+  await h.step("s1", ref("a/one"))
+
+  let event
+  const messages = await captureErrors(async () => {
+    event = await h.retry({ decision: { retry: false }, error: LOCAL_ERROR })
+  })
+
+  assert.deepEqual(event.decision, { retry: false })
+  assert.equal(h.switched.length, 0)
+  assert.ok(messages.some((message) => /could not get session s1/.test(message)))
+})
+
+test("a local failure does not list the session tree", async () => {
+  const h = await createHarness(
+    { fallbacks: [["a/one", "a/two"]] },
+    {
+      sessionListError: "session registry unavailable",
+      sessions: [{ id: "r1" }, { id: "c1", parentID: "r1" }],
+    },
+  )
+
+  await h.step("r1", ref("a/one"))
+  await h.step("c1", ref("a/one"))
+
+  let event
+  const messages = await captureErrors(async () => {
+    event = await h.retry({ sessionID: "c1", decision: { retry: false }, error: LOCAL_ERROR })
+  })
+
+  assert.deepEqual(event.decision, { retry: true, delay: 0 })
+  assert.deepEqual(h.switched, [{ sessionID: "c1", model: ref("a/two") }])
+  assert.ok(
+    !messages.some((message) => /could not list sessions/.test(message)),
+    `local fallback must not list sessions, got: ${JSON.stringify(messages)}`,
+  )
+})
+
+test("a local failure on a session whose designated model differs is not switched", async () => {
+  const h = await createHarness(
+    { fallbacks: [["a/one", "a/two"]] },
+    {
+      sessions: [
+        { id: "r1" },
+        { id: "c1", parentID: "r1", model: ref("b/one") },
+      ],
+    },
+  )
+
+  await h.step("r1", ref("a/one"))
+  await h.step("c1", ref("a/one"))
+
+  const event = await h.retry({ sessionID: "c1", attempt: 11, error: LOCAL_ERROR })
+
+  assert.deepEqual(event.decision, { retry: true, delay: 250 })
+  assert.equal(h.switched.length, 0)
+})
+
+test("a local failure on an archived failed session does not switch or force a retry", async () => {
+  const h = await createHarness(
+    { fallbacks: [["a/one", "a/two"]] },
+    {
+      sessions: [
+        { id: "r1", time: { archived: 123 } },
+        { id: "c1", parentID: "r1" },
+      ],
+    },
+  )
+
+  await h.step("r1", ref("a/one"))
+  await h.step("c1", ref("a/one"))
+
+  const event = await h.retry({ sessionID: "r1", attempt: 11, error: LOCAL_ERROR })
+
+  assert.deepEqual(event.decision, { retry: true, delay: 250 })
+  assert.equal(h.switched.length, 0)
 })
 
 test("sessions with a different working or designated model are left alone", async () => {
@@ -935,7 +1145,7 @@ test("sessions with a different working or designated model are left alone", asy
   await h.step("r1", ref("a/one"))
   await h.step("c1", ref("a/one"))
 
-  const event = await h.retry({ sessionID: "r1", attempt: 11 })
+  const event = await h.retry({ sessionID: "r1", attempt: 11, error: GLOBAL_ERROR })
 
   // c1's designated model is b/one, so it is not switched; r1 still is.
   assert.deepEqual(event.decision, { retry: true, delay: 0 })
@@ -960,7 +1170,7 @@ test("a failed session whose designated model differs is not switched and keeps 
   await h.step("r1", ref("a/one"))
   await h.step("c1", ref("a/one"))
 
-  const event = await h.retry({ sessionID: "c1", attempt: 11 })
+  const event = await h.retry({ sessionID: "c1", attempt: 11, error: GLOBAL_ERROR })
 
   // c1 is not switched (designated b/one) and its designated model is not the
   // target (a/two), so OpenCode's decision stays untouched. r1 is still moved.
@@ -1030,7 +1240,7 @@ test("archived sessions are skipped", async () => {
   await h.step("r1", ref("a/one"))
   await h.step("c1", ref("a/one"))
 
-  const event = await h.retry({ sessionID: "c1", attempt: 11 })
+  const event = await h.retry({ sessionID: "c1", attempt: 11, error: GLOBAL_ERROR })
 
   assert.deepEqual(event.decision, { retry: true, delay: 0 })
   assert.deepEqual(
@@ -1053,7 +1263,7 @@ test("an archived failed session does not force a retry", async () => {
   await h.step("r1", ref("a/one"))
   await h.step("c1", ref("a/one"))
 
-  const event = await h.retry({ sessionID: "r1", attempt: 11 })
+  const event = await h.retry({ sessionID: "r1", attempt: 11, error: GLOBAL_ERROR })
 
   assert.deepEqual(event.decision, { retry: true, delay: 250 })
   assert.deepEqual(
@@ -1074,7 +1284,7 @@ test("session list failure falls back to the failed session and its ancestors", 
   await h.step("r1", ref("a/one"))
   await h.step("c1", ref("a/one"))
 
-  const event = await h.retry({ sessionID: "c1", attempt: 11 })
+  const event = await h.retry({ sessionID: "c1", attempt: 11, error: GLOBAL_ERROR })
 
   assert.deepEqual(event.decision, { retry: true, delay: 0 })
   assert.deepEqual(
@@ -1095,7 +1305,7 @@ test("pagination collects the entire session tree", async () => {
   await h.step("r1", ref("a/one"))
   for (let i = 1; i <= 4; i += 1) await h.step(`c${i}`, ref("a/one"))
 
-  const event = await h.retry({ sessionID: "c3", attempt: 11 })
+  const event = await h.retry({ sessionID: "c3", attempt: 11, error: GLOBAL_ERROR })
 
   assert.deepEqual(event.decision, { retry: true, delay: 0 })
   assert.deepEqual(
@@ -1150,7 +1360,7 @@ test("events from a different location are ignored", async () => {
     data: { sessionID: "c1", model: ref("b/one") },
   })
 
-  const event = await h.retry({ sessionID: "r1", decision: { retry: false } })
+  const event = await h.retry({ sessionID: "r1", decision: { retry: false }, error: GLOBAL_ERROR })
 
   assert.deepEqual(event.decision, { retry: true, delay: 0 })
   // The foreign step event was ignored, so c1 still uses its designated a/one.
@@ -1169,7 +1379,7 @@ test("session.deleted clears the tracked working model", async () => {
   await h.step("c1", ref("b/one"))
   await h.emit({ type: "session.deleted", data: { sessionID: "c1" } })
 
-  const event = await h.retry({ sessionID: "r1", decision: { retry: false } })
+  const event = await h.retry({ sessionID: "r1", decision: { retry: false }, error: GLOBAL_ERROR })
 
   assert.deepEqual(event.decision, { retry: true, delay: 0 })
   assert.deepEqual(
@@ -1187,7 +1397,7 @@ test("session.deleted from another location is ignored", async () => {
   await h.step("c1", ref("b/one"))
   await h.emit({ type: "session.deleted", location: { directory: "D:/other" }, data: { sessionID: "c1" } })
 
-  const event = await h.retry({ sessionID: "r1", decision: { retry: false } })
+  const event = await h.retry({ sessionID: "r1", decision: { retry: false }, error: GLOBAL_ERROR })
 
   // c1's tracked working model is still b/one, so only r1 is switched.
   assert.deepEqual(

@@ -211,6 +211,41 @@ export class Cooldowns {
   }
 }
 
+export type FailureScope = "local" | "global"
+
+/**
+ * Provider failures that are confined to the current request, context or
+ * agent. They do not prove that the provider/model is unusable for other
+ * agents, so only the failed session should switch models.
+ *
+ * Everything else is treated as a provider-wide failure and switches the
+ * whole session tree. Unknown types intentionally default to "global" so a
+ * new OpenCode error type keeps the previous, wider recovery behaviour.
+ */
+const LOCAL_FAILURE_TYPES = new Set([
+  "provider.rate-limit",
+  "provider.content-filter",
+  "provider.invalid-request",
+  "provider.invalid-output",
+  "provider.timeout",
+])
+
+/**
+ * Classify why the current model cannot continue.
+ *
+ * `local` covers rate limits, content-policy blocks, invalid requests (for
+ * example context overflow), invalid or truncated model output, and request
+ * timeouts. `global` covers failures that make the provider/model unusable
+ * for every agent: no route/transport errors, authentication, quota/spend
+ * limits, provider-internal errors, unsupported operations and unknown
+ * provider errors.
+ */
+export function failureScope(error: unknown): FailureScope {
+  if (!isRecord(error)) return "global"
+  const type = typeof error.type === "string" ? error.type.trim().toLowerCase() : ""
+  return LOCAL_FAILURE_TYPES.has(type) ? "local" : "global"
+}
+
 const USER_ABORT_PHRASES = [
   "aborted by user",
   "user aborted",

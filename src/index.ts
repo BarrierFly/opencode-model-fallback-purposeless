@@ -6,9 +6,10 @@
  * Behaviour summary:
  * - `fallbacks` is a list of chains (ordered model references).
  * - The plugin intercepts model-call failures inside the `retry` hook, before
- *   OpenCode gives up, and switches the session tree to the next model in the
- *   chain. No synthetic "continue" message is ever sent: OpenCode retries the
- *   same step with the same context (messages/tools/system) on the new model.
+ *   OpenCode gives up, and switches the failed agent (or the whole session
+ *   tree for provider-wide failures) to the next model in the chain. No
+ *   synthetic "continue" message is ever sent: OpenCode retries the same step
+ *   with the same context (messages/tools/system) on the new model.
  * - A failed model must be in a non-final position of a chain; the next entry is
  *   never skipped, so an unavailable/invalid entry blocks fallback instead of
  *   jumping past it.
@@ -19,8 +20,12 @@
  *   the last reserved slot; non-retryable failures switch immediately.
  * - When a switch happens for the failed session, `event.decision` becomes
  *   `{ retry: true, delay: 0 }` so the same step is retried with the new model.
- * - The whole session tree (root + descendants) is switched, but only for
- *   sessions whose working and designated models both equal the failed model.
+ * - Failures are classified by scope. Request/context-local failures (rate
+ *   limits, content filters, invalid requests/outputs, timeouts) switch only
+ *   the failed agent's session. Provider-wide failures (no route, transport,
+ *   auth, quota, provider-internal, unknown, ...) switch the whole session
+ *   tree (root + descendants), but only for sessions whose working and
+ *   designated models both equal the failed model.
  * - Recently failed models are cooled down for `cooldownMs` (default 5 min),
  *   but only when a switch actually happens.
  */
@@ -32,6 +37,7 @@ import {
   Cooldowns,
   MAX_FALLBACK_SLOTS,
   fallbackDepth,
+  failureScope,
   formatRef,
   isAvailable,
   isUserAbort,
@@ -319,16 +325,33 @@ export default Plugin.define({
         return
       }
 
-      const tree = await collectSessionTree(sessionID)
+      const scope = failureScope(error)
       const agentModels = await loadAgentModels()
       const switched = new Set<string>()
 
-      const failedSessionBefore = tree.sessions.find((session) => session.id === sessionID)
+      let sessions: SessionLike[]
+      let containsFailed: boolean
+      let failedSessionBefore: SessionLike | undefined
+
+      if (scope === "local") {
+        // A request/context-local failure says nothing about other agents, so
+        // only the failed session is considered. No session listing is needed.
+        failedSessionBefore = await getSession(sessionID)
+        if (!failedSessionBefore) return
+        sessions = [failedSessionBefore]
+        containsFailed = true
+      } else {
+        const tree = await collectSessionTree(sessionID)
+        sessions = tree.sessions
+        containsFailed = tree.containsFailed
+        failedSessionBefore = tree.sessions.find((session) => session.id === sessionID)
+      }
+
       const failedDesignatedBefore = failedSessionBefore
         ? designatedModel(failedSessionBefore, agentModels)
         : undefined
 
-      for (const session of tree.sessions) {
+      for (const session of sessions) {
         if (session.time?.archived) continue
 
         const designated = designatedModel(session, agentModels)
@@ -353,7 +376,7 @@ export default Plugin.define({
       // retries before that must not poison the chain.
       if (switched.size > 0) cooldowns.markFailed(failed, now)
 
-      if (!tree.containsFailed) return
+      if (!containsFailed) return
       if (!failedSessionBefore || failedSessionBefore.time?.archived) return
 
       const shouldForceRetry =
