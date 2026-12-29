@@ -189,10 +189,12 @@ async function createHarness(options = {}, testOptions = {}) {
         if (testOptions.switchError) throw new Error(testOptions.switchError)
         switched.push(input)
       },
-      synthetic: async (input) => {
-        if (testOptions.syntheticError) throw new Error(testOptions.syntheticError)
-        synthetic.push(input)
-      },
+      synthetic: testOptions.noSynthetic
+        ? undefined
+        : async (input) => {
+            if (testOptions.syntheticError) throw new Error(testOptions.syntheticError)
+            synthetic.push(input)
+          },
       list: async ({ limit = 100, cursor } = {}) => {
         if (testOptions.sessionListError) throw new Error(testOptions.sessionListError)
         const all = [...sessions.values()]
@@ -654,7 +656,6 @@ test("retryable failure at attempt 11 switches to the next model and forces an i
 
   assert.deepEqual(event.decision, { retry: true, delay: 0 })
   assert.deepEqual(h.switched, [{ sessionID: "s1", model: { providerID: "a", id: "two" } }])
-  assert.equal(h.synthetic.length, 0)
 })
 
 test("non-retryable failure switches immediately even at attempt 2", async () => {
@@ -665,7 +666,6 @@ test("non-retryable failure switches immediately even at attempt 2", async () =>
 
   assert.deepEqual(event.decision, { retry: true, delay: 0 })
   assert.deepEqual(h.switched, [{ sessionID: "s1", model: { providerID: "a", id: "two" } }])
-  assert.equal(h.synthetic.length, 0)
 })
 
 test("a missing or malformed decision is treated as non-retryable", async () => {
@@ -691,7 +691,7 @@ test("a non-finite attempt is treated as attempt 1", async () => {
 })
 
 test("depth 2 reserves two slots and walks A -> B -> C across attempts 10 and 11", async () => {
-  const h = await createHarness({ fallbacks: [["a/one", "b/one", "c/one"]] })
+  const h = await createHarness({ fallbacks: [["a/one", "b/one", "c/one"]] }, { noSynthetic: true })
   await h.step("s1", ref("a/one"))
 
   const atNine = await h.retry({ attempt: 9 })
@@ -709,7 +709,7 @@ test("depth 2 reserves two slots and walks A -> B -> C across attempts 10 and 11
 })
 
 test("depth 3 switches on attempts 9, 10 and 11", async () => {
-  const h = await createHarness({ fallbacks: [["a/one", "b/one", "c/one", "d/one"]] })
+  const h = await createHarness({ fallbacks: [["a/one", "b/one", "c/one", "d/one"]] }, { noSynthetic: true })
   await h.step("s1", ref("a/one"))
 
   const first = await h.retry({ attempt: 9 })
@@ -757,7 +757,6 @@ test("the last model in a chain or a model without a chain is left alone", async
   const unconfigured = await h.retry({ model: ref("b/one"), attempt: 2, decision: { retry: false } })
   assert.deepEqual(unconfigured.decision, { retry: false })
   assert.equal(h.switched.length, 0)
-  assert.equal(h.synthetic.length, 0)
 })
 
 test("a fallback may change only the variant of the same model", async () => {
@@ -772,7 +771,6 @@ test("a fallback may change only the variant of the same model", async () => {
   assert.deepEqual(h.switched, [
     { sessionID: "s1", model: { providerID: "a", id: "one" } },
   ])
-  assert.equal(h.synthetic.length, 0)
 })
 
 test("a fallback to the exact same reference does not switch", async () => {
@@ -782,7 +780,6 @@ test("a fallback to the exact same reference does not switch", async () => {
 
   assert.deepEqual(event.decision, { retry: false })
   assert.equal(h.switched.length, 0)
-  assert.equal(h.synthetic.length, 0)
 })
 
 test("consistent next entries across chains resolve to that model", async () => {
@@ -801,12 +798,15 @@ test("consistent next entries across chains resolve to that model", async () => 
 })
 
 test("conflicting next entries do not switch, keep the decision and warn only once", async () => {
-  const h = await createHarness({
-    fallbacks: [
-      ["b/one", "c/one"],
-      ["b/one", "null"],
-    ],
-  })
+  const h = await createHarness(
+    {
+      fallbacks: [
+        ["b/one", "c/one"],
+        ["b/one", "null"],
+      ],
+    },
+    { noSynthetic: true },
+  )
   await h.step("s1", ref("b/one"))
 
   const messages = await captureErrors(async () => {
@@ -834,7 +834,7 @@ test("conflicting next entries do not switch, keep the decision and warn only on
 
 test("invalid next entries (null / fail / break / empty) never switch", async () => {
   for (const marker of ["null", "fail", "break", "", "  "]) {
-    const h = await createHarness({ fallbacks: [["b/one", marker]] })
+    const h = await createHarness({ fallbacks: [["b/one", marker]] }, { noSynthetic: true })
     await h.step("s1", ref("b/one"))
 
     const event = await h.retry({ model: ref("b/one"), decision: { retry: false } })
@@ -962,7 +962,6 @@ test("root and child sessions whose working and designated models both match are
     h.switched.map((item) => item.sessionID).sort(),
     ["c1", "r1"],
   )
-  assert.equal(h.synthetic.length, 0)
 })
 
 test("a global non-retryable failure switches the whole session tree immediately", async () => {
@@ -1016,7 +1015,6 @@ test("a rate-limited failed session switches only itself, not the rest of the se
 
   assert.deepEqual(event.decision, { retry: true, delay: 0 })
   assert.deepEqual(h.switched, [{ sessionID: "c1", model: ref("a/two") }])
-  assert.equal(h.synthetic.length, 0)
 })
 
 test("every local failure type switches only the failed session", async () => {
@@ -1153,7 +1151,6 @@ test("sessions with a different working or designated model are left alone", asy
     h.switched.map((item) => item.sessionID),
     ["r1"],
   )
-  assert.equal(h.synthetic.length, 0)
 })
 
 test("a failed session whose designated model differs is not switched and keeps the decision", async () => {
@@ -1179,7 +1176,6 @@ test("a failed session whose designated model differs is not switched and keeps 
     h.switched.map((item) => item.sessionID),
     ["r1"],
   )
-  assert.equal(h.synthetic.length, 0)
 })
 
 test("a failed session already designated to the target is not switched but retries immediately", async () => {
@@ -1194,7 +1190,6 @@ test("a failed session already designated to the target is not switched but retr
 
   assert.equal(h.switched.length, 0)
   assert.deepEqual(event.decision, { retry: true, delay: 0 })
-  assert.equal(h.synthetic.length, 0)
 })
 
 test("a variant mismatch between working and designated models is left alone", async () => {
@@ -1209,7 +1204,6 @@ test("a variant mismatch between working and designated models is left alone", a
 
   assert.equal(h.switched.length, 0)
   assert.deepEqual(event.decision, { retry: true, delay: 250 })
-  assert.equal(h.synthetic.length, 0)
 })
 
 test("an unset variant and the explicit default variant are the same selection", async () => {
@@ -1339,7 +1333,6 @@ test("non-provider errors and user aborts are ignored", async () => {
 
     assert.deepEqual(event.decision, { retry: false }, `${error.type} must not change the decision`)
     assert.equal(h.switched.length, 0, `${error.type} must not switch`)
-    assert.equal(h.synthetic.length, 0)
   }
 
   const h = await createHarness({ fallbacks: [["a/one", "a/two"]] })
@@ -1362,6 +1355,79 @@ test("a switch logs the failure cause, scope and attempt", async () => {
   assert.ok(/429/.test(switched[0]), switched[0])
   assert.ok(/scope local/.test(switched[0]), switched[0])
   assert.ok(/attempt 11/.test(switched[0]), switched[0])
+
+  // The same decision is shown in the switched session, as a non-resuming notice.
+  assert.equal(h.synthetic.length, 1, JSON.stringify(h.synthetic))
+  assert.equal(h.synthetic[0].sessionID, "s1")
+  assert.equal(h.synthetic[0].text, switched[0])
+  assert.equal(h.synthetic[0].resume, false)
+  assert.equal(h.synthetic[0].description, "model-fallback")
+})
+
+test("a global switch notifies every switched session in its own transcript", async () => {
+  const h = await createHarness(
+    { fallbacks: [["a/one", "a/two"]] },
+    { sessions: [{ id: "r1" }, { id: "c1", parentID: "r1" }] },
+  )
+  await h.step("r1", ref("a/one"))
+  await h.step("c1", ref("a/one"))
+
+  await h.retry({ sessionID: "r1", attempt: 11, error: GLOBAL_ERROR })
+
+  assert.deepEqual(
+    h.synthetic.map((item) => item.sessionID).sort(),
+    ["c1", "r1"],
+  )
+  assert.deepEqual(h.switched.map((item) => item.sessionID).sort(), ["c1", "r1"])
+})
+
+test("blocked and failed switches are shown in the failed session", async () => {
+  const h = await createHarness({ fallbacks: [["a/one", "a/two"]] })
+  await h.step("s1", ref("b/one"))
+  await h.retry({ model: ref("b/one"), decision: { retry: false } })
+  assert.equal(h.synthetic.length, 1, JSON.stringify(h.synthetic))
+  assert.equal(h.synthetic[0].sessionID, "s1")
+  assert.ok(/no fallback model is configured after it/.test(h.synthetic[0].text), h.synthetic[0].text)
+  assert.ok(/provider\.rate-limit/.test(h.synthetic[0].text), h.synthetic[0].text)
+
+  const failing = await createHarness(
+    { fallbacks: [["a/one", "a/two"]] },
+    { switchError: "switch rejected" },
+  )
+  await failing.step("s1", ref("a/one"))
+  await failing.retry({ decision: { retry: false } })
+  const failureNotice = failing.synthetic.find((item) => /failed to switch session s1/.test(item.text))
+  assert.ok(failureNotice, JSON.stringify(failing.synthetic))
+  assert.equal(failureNotice.sessionID, "s1")
+  assert.ok(/switch rejected/.test(failureNotice.text), failureNotice.text)
+  assert.ok(
+    failing.synthetic.some((item) => /no eligible session/.test(item.text)),
+    JSON.stringify(failing.synthetic),
+  )
+})
+
+test("a failed or missing transcript notice does not break fallback", async () => {
+  const failing = await createHarness(
+    { fallbacks: [["a/one", "a/two"]] },
+    { syntheticError: "inbox unavailable" },
+  )
+  await failing.step("s1", ref("a/one"))
+  const messages = await captureErrors(async () => {
+    const event = await failing.retry({ decision: { retry: false } })
+    assert.deepEqual(event.decision, { retry: true, delay: 0 })
+  })
+  assert.equal(failing.switched.length, 1)
+  assert.ok(messages.some((message) => /could not show fallback notice/.test(message)), JSON.stringify(messages))
+  assert.ok(messages.some((message) => /switched session s1/.test(message)), JSON.stringify(messages))
+
+  const missing = await createHarness(
+    { fallbacks: [["a/one", "a/two"]] },
+    { noSynthetic: true },
+  )
+  await missing.step("s1", ref("a/one"))
+  const event = await missing.retry({ decision: { retry: false } })
+  assert.deepEqual(event.decision, { retry: true, delay: 0 })
+  assert.equal(missing.switched.length, 1)
 })
 
 test("blocked fallbacks log the failure cause once per session/model/reason", async () => {
@@ -1495,7 +1561,6 @@ test("a switchModel failure is caught and leaves the decision untouched", async 
   })
 
   assert.equal(h.switched.length, 0)
-  assert.equal(h.synthetic.length, 0)
   assert.ok(messages.some((message) => /failed to switch session/.test(message)))
 })
 
@@ -1521,7 +1586,6 @@ test("missing event API logs a warning but the retry hook still intercepts failu
     h.switched.map((item) => item.sessionID),
     ["c1"],
   )
-  assert.equal(h.synthetic.length, 0)
 })
 
 test("cleanup stops the event subscription and disposes the retry hook", async () => {
@@ -1538,5 +1602,4 @@ test("cleanup stops the event subscription and disposes the retry hook", async (
   const event = await h.retry({ decision: { retry: false } })
   assert.deepEqual(event.decision, { retry: false })
   assert.equal(h.switched.length, 0)
-  assert.equal(h.synthetic.length, 0)
 })

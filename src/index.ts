@@ -26,6 +26,10 @@
  *   auth, quota, provider-internal, unknown, ...) switch the whole session
  *   tree (root + descendants), but only for sessions whose working and
  *   designated models both equal the failed model.
+ * - Fallback decisions (switches, switch failures and blocked switches) are
+ *   reported as a synthetic message in the failed session (or the switched
+ *   session), so they appear in the transcript; the same text still goes to
+ *   stderr.
  * - Recently failed models are cooled down for `cooldownMs` (default 5 min),
  *   but only when a switch actually happens.
  */
@@ -92,11 +96,33 @@ export default Plugin.define({
     let retryRegistration: Disposable | undefined
     let eventLoop: Promise<void> | undefined
 
-    /** Warn once per session/model/reason so retry storms do not spam stderr. */
-    function warnOnce(key: string, message: string): void {
+    /**
+     * Report a fallback decision once per session/model/reason, both to stderr
+     * (captured by the host process) and as a synthetic message in the failed
+     * session itself, so the user sees it in the transcript.
+     */
+    function warnOnce(key: string, sessionID: string, message: string): void {
       if (warned.has(key)) return
       warned.add(key)
       console.error(message)
+      void showInSession(sessionID, message)
+    }
+
+    /** Append a notice to the session transcript. Never throws; logs on failure. */
+    async function showInSession(sessionID: string, message: string): Promise<void> {
+      if (typeof ctx?.session?.synthetic !== "function") return
+      try {
+        await ctx.session.synthetic({
+          sessionID,
+          text: message,
+          description: "model-fallback",
+          resume: false,
+        })
+      } catch (error) {
+        console.error(
+          `model-fallback: could not show fallback notice in session ${sessionID}: ${describeError(error)}`,
+        )
+      }
     }
 
     // ---------------------------------------------------------------------
@@ -274,6 +300,7 @@ export default Plugin.define({
       if (!isModelCallFailure(error)) {
         warnOnce(
           `ignored|${sessionID}|${formatRef(failed)}|${errorType(error)}`,
+          sessionID,
           `model-fallback: not switching from ${formatRef(failed)}: error ${describeFailure(error)} is not a provider failure`,
         )
         return
@@ -281,6 +308,7 @@ export default Plugin.define({
       if (isUserAbort(error)) {
         warnOnce(
           `abort|${sessionID}|${formatRef(failed)}|${errorType(error)}`,
+          sessionID,
           `model-fallback: not switching from ${formatRef(failed)}: error ${describeFailure(error)} is a user abort`,
         )
         return
@@ -299,6 +327,7 @@ export default Plugin.define({
       if (resolution.kind === "none") {
         warnOnce(
           `none|${sessionID}|${formatRef(failed)}`,
+          sessionID,
           `model-fallback: not switching from ${formatRef(failed)}: no fallback model is configured after it; failure: ${failure}`,
         )
         return
@@ -307,6 +336,7 @@ export default Plugin.define({
       if (resolution.kind === "conflict") {
         warnOnce(
           `conflict|${sessionID}|${formatRef(failed)}`,
+          sessionID,
           `model-fallback: ${formatRef(failed)} has conflicting fallbacks: ${describeCandidates(resolution.candidates)}; not switching; failure: ${failure}`,
         )
         return
@@ -315,6 +345,7 @@ export default Plugin.define({
       if (resolution.kind === "invalid") {
         warnOnce(
           `invalid|${sessionID}|${formatRef(failed)}`,
+          sessionID,
           `model-fallback: the fallback for ${formatRef(failed)} is not a usable model (${describeCandidates(resolution.candidates)}); not switching; failure: ${failure}`,
         )
         return
@@ -324,6 +355,7 @@ export default Plugin.define({
       if (sameRef(target, failed)) {
         warnOnce(
           `self|${sessionID}|${formatRef(failed)}`,
+          sessionID,
           `model-fallback: not switching from ${formatRef(failed)}: the configured fallback points to the same model; failure: ${failure}`,
         )
         return
@@ -340,6 +372,7 @@ export default Plugin.define({
       if (!isAvailable(target, available)) {
         warnOnce(
           `unavailable|${sessionID}|${formatRef(failed)}|${formatRef(target)}`,
+          sessionID,
           `model-fallback: no available fallback model for ${formatRef(failed)}; ${formatRef(target)} is unavailable; failure: ${failure}`,
         )
         return
@@ -347,6 +380,7 @@ export default Plugin.define({
       if (cooldowns.isCooling(target, now)) {
         warnOnce(
           `cooling|${sessionID}|${formatRef(failed)}|${formatRef(target)}`,
+          sessionID,
           `model-fallback: no available fallback model for ${formatRef(failed)}; ${formatRef(target)} is cooling down; failure: ${failure}`,
         )
         return
@@ -388,19 +422,20 @@ export default Plugin.define({
         try {
           await ctx.session.switchModel({ sessionID: session.id, model: refToModel(target) })
           switched.add(session.id)
-          console.error(
-            `model-fallback: switched session ${session.id} from ${formatRef(failed)} to ${formatRef(target)}; failure: ${failure}`,
-          )
+          const message = `model-fallback: switched session ${session.id} from ${formatRef(failed)} to ${formatRef(target)}; failure: ${failure}`
+          console.error(message)
+          await showInSession(session.id, message)
         } catch (switchError) {
-          console.error(
-            `model-fallback: failed to switch session ${session.id} from ${formatRef(failed)} to ${formatRef(target)}: ${describeError(switchError)}; failure: ${failure}`,
-          )
+          const message = `model-fallback: failed to switch session ${session.id} from ${formatRef(failed)} to ${formatRef(target)}: ${describeError(switchError)}; failure: ${failure}`
+          console.error(message)
+          await showInSession(session.id, message)
         }
       }
 
       if (switched.size === 0) {
         warnOnce(
           `noswitch|${sessionID}|${formatRef(failed)}|${formatRef(target)}`,
+          sessionID,
           `model-fallback: not switching from ${formatRef(failed)} to ${formatRef(target)}: no eligible session (working and designated models must both match the failed model); failure: ${failure}`,
         )
       }

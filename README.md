@@ -35,11 +35,13 @@ Local failures are typically caused by the current request or context (a rate li
 
 ## Logging
 
-All logs go to stderr with the `model-fallback:` prefix. Decision logs include the failure cause (`error.type`, `error.message`), the failure scope (`local` / `global`) and the retry `attempt`:
+All logs use the `model-fallback:` prefix and are written to stderr. Fallback decisions are **also shown as a synthetic message in the session transcript** (the failed session, or each switched session) via `session.synthetic` with `resume: false`, so they appear in the TUI / the subagent's own session without starting or resuming an agent turn. If `session.synthetic` is unavailable or fails, the decision is still logged to stderr and a `could not show fallback notice` warning is logged.
 
-- **Switch** — `switched session <id> from <failed> to <target>; failure: <type>: <message> [scope <scope>] (attempt <n>)`. A failed `switchModel` call is logged with the same failure details.
-- **Blocked switch** — one warning per session/model/reason for: no fallback configured after the model, conflicting fallbacks, invalid next entry, a fallback pointing back to the same model, an unavailable or cooling target, no eligible session (working and designated models do not both match the failed model), non-provider errors and user aborts. Each warning carries the same failure details.
-- **Native retry** — when the plugin deliberately leaves a retryable failure to OpenCode's native retries, nothing is logged.
+Decision messages include the failure cause (`error.type`, `error.message`), the failure scope (`local` / `global`) and the retry `attempt`:
+
+- **Switch** — `switched session <id> from <failed> to <target>; failure: <type>: <message> [scope <scope>] (attempt <n>)`, shown in the switched session. A failed `switchModel` call is shown and logged with the same failure details.
+- **Blocked switch** — one notice per session/model/reason for: no fallback configured after the model, conflicting fallbacks, invalid next entry, a fallback pointing back to the same model, an unavailable or cooling target, no eligible session (working and designated models do not both match the failed model), non-provider errors and user aborts. Each notice is shown in the failed session and carries the same failure details.
+- **Native retry** — when the plugin deliberately leaves a retryable failure to OpenCode's native retries, nothing is shown or logged.
 
 ## Install locally
 
