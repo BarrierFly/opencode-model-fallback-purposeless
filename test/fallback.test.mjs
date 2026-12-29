@@ -161,14 +161,14 @@ async function createHarness(options = {}, testOptions = {}) {
   const switched = []
   const synthetic = []
   const disposed = []
-  const bus = createEventBus()
+  const bus = testOptions.bus ?? createEventBus()
   const setupErrors = []
 
   const agents = testOptions.agents ?? []
 
   const ctx = {
     options,
-    location: { directory: "C:/work" },
+    location: { directory: testOptions.directory ?? "C:/work" },
     session: {
       hook: async (name, fn) => {
         hooks.set(name, fn)
@@ -185,10 +185,12 @@ async function createHarness(options = {}, testOptions = {}) {
       },
       synthetic: testOptions.noSynthetic
         ? undefined
-        : async (input) => {
-            if (testOptions.syntheticError) throw new Error(testOptions.syntheticError)
-            synthetic.push(input)
-          },
+        : testOptions.synthetic
+          ? testOptions.synthetic
+          : async (input) => {
+              if (testOptions.syntheticError) throw new Error(testOptions.syntheticError)
+              synthetic.push(input)
+            },
       list: async ({ limit = 100, cursor } = {}) => {
         if (testOptions.sessionListError) throw new Error(testOptions.sessionListError)
         const all = [...sessions.values()]
@@ -330,6 +332,14 @@ function withNow(now, fn) {
       Date.now = original
     }
   }
+}
+
+function withTimeout(promise, ms, message) {
+  let timer
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(message)), ms)
+  })
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer))
 }
 
 // ---------------------------------------------------------------------------
@@ -976,8 +986,9 @@ test("a global failure in session.execution.failed switches the whole session tr
   )
   assert.ok(h.synthetic.every((item) => item.resume === false))
 
-  // workingModels for both switched sessions points at a/two, so a later
-  // failure continues the chain from a/two instead of revisiting a/one.
+  // Only the failed session is immediately tracked as working on a/two; the
+  // sibling r1 is switched too but has not executed on a/two yet, so a later
+  // failure of c1 only advances c1 until r1 actually runs on the new model.
   const next = await createHarness(
     { fallbacks: [["a/one", "a/two", "a/three"]] },
     { sessions: [{ id: "r1" }, { id: "c1", parentID: "r1" }] },
@@ -985,10 +996,14 @@ test("a global failure in session.execution.failed switches the whole session tr
   await next.step("r1", ref("a/one"))
   await next.step("c1", ref("a/one"))
   await next.executionFailed("c1", GLOBAL_ERROR)
+  assert.deepEqual(
+    next.switched.map((item) => `${item.sessionID}:${item.model.id}`).sort(),
+    ["c1:two", "r1:two"],
+  )
   await next.executionFailed("c1", GLOBAL_ERROR)
   assert.deepEqual(
     next.switched.map((item) => `${item.sessionID}:${item.model.id}`).sort(),
-    ["c1:three", "c1:two", "r1:three", "r1:two"],
+    ["c1:three", "c1:two", "r1:two"],
   )
 })
 
@@ -1573,6 +1588,178 @@ test("events from a different location are ignored", async () => {
     h.switched.map((item) => item.sessionID).sort(),
     ["c1", "r1"],
   )
+})
+
+test("location-less reactive failures use session.location.directory with normalized comparison", async () => {
+  const foreignMessages = []
+  const foreign = await createHarness(
+    { fallbacks: [["a/one", "a/two"]] },
+    {
+      directory: "C:\\Work\\",
+      sessions: [{ id: "s1", model: ref("a/one"), location: { directory: "D:\\Other\\" } }],
+    },
+  )
+  const messages = await captureErrors(async () => {
+    await foreign.executionFailed("s1", LOCAL_ERROR)
+  })
+  foreignMessages.push(...messages)
+  assert.deepEqual(foreignMessages, [])
+  assert.equal(foreign.switched.length, 0)
+  assert.equal(foreign.synthetic.length, 0)
+
+  const matching = await createHarness(
+    { fallbacks: [["a/one", "a/two"]] },
+    {
+      directory: "c:/work",
+      sessions: [{ id: "s1", model: ref("a/one"), location: { directory: "C:\\WORK\\" } }],
+    },
+  )
+  await matching.executionFailed("s1", LOCAL_ERROR)
+  assert.deepEqual(matching.switched, [{ sessionID: "s1", model: ref("a/two") }])
+  assert.equal(matching.synthetic.length, 1)
+})
+
+test("multiple plugin instances sharing an event bus handle location-less failures only in the owning directory", async () => {
+  const bus = createEventBus()
+  const sessions = [
+    { id: "sA", model: ref("a/one"), location: { directory: "C:\\Work\\Project\\" } },
+    { id: "sB", model: ref("a/one"), location: { directory: "D:/Other/Project" } },
+  ]
+  const a = await createHarness(
+    { fallbacks: [["a/one", "a/two"]] },
+    { bus, directory: "c:/work/project", sessions },
+  )
+  const b = await createHarness(
+    { fallbacks: [["a/one", "a/two"]] },
+    { bus, directory: "D:\\other\\project\\", sessions },
+  )
+
+  const messages = await captureErrors(async () => {
+    await a.executionFailed("sA", GLOBAL_ERROR)
+    assert.deepEqual(a.switched, [{ sessionID: "sA", model: ref("a/two") }])
+    assert.equal(b.switched.length, 0)
+    assert.deepEqual(a.synthetic.map((item) => item.sessionID), ["sA"])
+    assert.equal(b.synthetic.length, 0)
+
+    await a.executionFailed("sB", GLOBAL_ERROR)
+  })
+
+  assert.deepEqual(messages.filter((message) => !/switched session/.test(message)), [])
+  assert.deepEqual(a.switched, [{ sessionID: "sA", model: ref("a/two") }])
+  assert.deepEqual(b.switched, [{ sessionID: "sB", model: ref("a/two") }])
+  assert.deepEqual(a.synthetic.map((item) => item.sessionID), ["sA"])
+  assert.deepEqual(b.synthetic.map((item) => item.sessionID), ["sB"])
+})
+
+test("stale sibling execution failures after a global switch do not cascade or notify again", async () => {
+  const h = await createHarness(
+    { fallbacks: [["a/one", "a/two", "a/three"]] },
+    { sessions: [{ id: "r1" }, { id: "c1", parentID: "r1" }] },
+  )
+  await h.step("r1", ref("a/one"))
+  await h.step("c1", ref("a/one"))
+
+  await h.executionFailed("c1", GLOBAL_ERROR)
+  assert.deepEqual(
+    h.switched.map((item) => `${item.sessionID}:${item.model.id}`).sort(),
+    ["c1:two", "r1:two"],
+  )
+  assert.deepEqual(h.synthetic.map((item) => item.sessionID).sort(), ["c1", "r1"])
+
+  // Same failure wave: r1's old in-flight execution on a/one fails after the
+  // switch. It must be ignored silently: no switch, notice or warning.
+  const messages = await captureErrors(async () => {
+    await h.executionFailed("r1", GLOBAL_ERROR)
+  })
+  assert.deepEqual(messages, [])
+  assert.deepEqual(
+    h.switched.map((item) => `${item.sessionID}:${item.model.id}`).sort(),
+    ["c1:two", "r1:two"],
+  )
+  assert.deepEqual(h.synthetic.map((item) => item.sessionID).sort(), ["c1", "r1"])
+})
+
+test("a genuine failure of a new execution on the target continues the fallback chain", async () => {
+  const h = await createHarness(
+    { fallbacks: [["a/one", "a/two", "b/one", "c/one"]] },
+    { sessions: [{ id: "r1" }, { id: "c1", parentID: "r1" }] },
+  )
+  await h.step("r1", ref("a/one"))
+  await h.step("c1", ref("a/one"))
+  await h.executionFailed("c1", GLOBAL_ERROR)
+
+  // Old execution event from the pre-switch model is ignored.
+  await h.executionFailed("r1", GLOBAL_ERROR)
+  assert.equal(h.switched.length, 2)
+
+  // r1 actually starts a new execution on the target a/two and fails: it walks
+  // on to b/one (local scope switches only the failed session).
+  await h.step("r1", ref("a/two"))
+  await h.executionFailed("r1", LOCAL_ERROR)
+  assert.deepEqual(
+    h.switched.map((item) => `${item.sessionID}:${item.model.providerID}/${item.model.id}`).sort(),
+    ["c1:a/two", "r1:a/two", "r1:b/one"],
+  )
+  assert.equal(h.synthetic.length, 3)
+
+  // The failed session itself keeps walking on subsequent failures too.
+  await h.executionFailed("r1", LOCAL_ERROR)
+  assert.deepEqual(
+    h.switched.map((item) => `${item.sessionID}:${item.model.providerID}/${item.model.id}`).sort(),
+    ["c1:a/two", "r1:a/two", "r1:b/one", "r1:c/one"],
+  )
+  assert.equal(h.synthetic.length, 4)
+})
+
+test("a session notice that never resolves does not block switches or later events", async () => {
+  const notices = []
+  const h = await createHarness(
+    { fallbacks: [["a/one", "a/two", "a/three"]] },
+    {
+      sessions: [{ id: "s1" }],
+      synthetic: (input) => {
+        notices.push(input)
+        return new Promise(() => {})
+      },
+    },
+  )
+  await h.step("s1", ref("a/one"))
+
+  const event = await withTimeout(
+    h.retry({ decision: { retry: false } }),
+    500,
+    "retry hook was blocked by the session notice",
+  )
+  assert.deepEqual(event.decision, { retry: true, delay: 0 })
+  assert.deepEqual(h.switched, [{ sessionID: "s1", model: ref("a/two") }])
+  assert.equal(notices.length, 1)
+
+  await withTimeout(
+    h.executionFailed("s1", LOCAL_ERROR),
+    500,
+    "event loop was blocked by the session notice",
+  )
+  assert.deepEqual(h.switched.map((item) => item.model), [ref("a/two"), ref("a/three")])
+  assert.equal(notices.length, 2)
+})
+
+test("duplicate event IDs are ignored", async () => {
+  const h = await createHarness(
+    { fallbacks: [["a/one", "a/two", "a/three"]] },
+    { sessions: [{ id: "s1" }] },
+  )
+  await h.step("s1", ref("a/one"))
+
+  const event = {
+    id: "evt-1",
+    type: "session.execution.failed",
+    data: { sessionID: "s1", error: LOCAL_ERROR },
+  }
+  await h.emit(event)
+  await h.emit(event)
+
+  assert.deepEqual(h.switched, [{ sessionID: "s1", model: ref("a/two") }])
+  assert.equal(h.synthetic.length, 1)
 })
 
 test("session.deleted clears the tracked working model", async () => {

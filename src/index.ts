@@ -65,11 +65,16 @@ interface SessionTime {
   archived?: unknown
 }
 
+interface SessionLocation {
+  directory?: string
+}
+
 interface SessionLike {
   id: string
   parentID?: string | null
   agent?: string
   model?: unknown
+  location?: SessionLocation
   time?: SessionTime
 }
 
@@ -103,7 +108,15 @@ export default Plugin.define({
 
     const cooldowns = new Cooldowns(config.cooldownMs)
     const workingModels = new Map<string, ModelRef>()
+    /**
+     * Sessions that were switched away from a model but have not shown any new
+     * execution on the target yet (no `session.step.started` and no retry hook
+     * event for another model). Failure events for the old model while this
+     * entry is present belong to executions that started before the switch.
+     */
+    const switchedAway = new Map<string, { from: ModelRef; to: ModelRef }>()
     const warned = new Set<string>()
+    const seenEventIDs = new Set<string>()
     const controller = new AbortController()
 
     let retryRegistration: Disposable | undefined
@@ -118,23 +131,33 @@ export default Plugin.define({
       if (warned.has(key)) return
       warned.add(key)
       console.error(message)
-      void showInSession(sessionID, message)
+      showInSession(sessionID, message)
     }
 
-    /** Append a notice to the session transcript. Never throws; logs on failure. */
-    async function showInSession(sessionID: string, message: string): Promise<void> {
+    /**
+     * Append a notice to the session transcript without blocking the caller:
+     * `session.synthetic` may not resolve until the session is drained, so it is
+     * strictly fire-and-forget. Never throws and never leaves a rejected promise.
+     */
+    function showInSession(sessionID: string, message: string): void {
       if (typeof ctx?.session?.synthetic !== "function") return
+      const logFailure = (error: unknown) => {
+        console.error(
+          `model-fallback: could not show fallback notice in session ${sessionID}: ${describeError(error)}`,
+        )
+      }
       try {
-        await ctx.session.synthetic({
+        const result = ctx.session.synthetic({
           sessionID,
           text: message,
           description: "model-fallback",
           resume: false,
         })
+        if (isRecord(result) && typeof (result as { then?: unknown }).then === "function") {
+          void Promise.resolve(result).catch(logFailure)
+        }
       } catch (error) {
-        console.error(
-          `model-fallback: could not show fallback notice in session ${sessionID}: ${describeError(error)}`,
-        )
+        logFailure(error)
       }
     }
 
@@ -424,16 +447,19 @@ export default Plugin.define({
         try {
           await ctx.session.switchModel({ sessionID: session.id, model: refToModel(target) })
           switched.add(session.id)
-          // Keep tracking in sync with the session's new model so later events
-          // and failures continue the chain from the target, not the old model.
-          workingModels.set(session.id, target)
+          switchedAway.set(session.id, { from: failed, to: target })
+          // Only the failed session is known to be retried on the target now.
+          // Other switched sessions may still have an execution in flight on
+          // the old model; their working model is updated when a new step or
+          // retry event is observed, so stale failures cannot cascade.
+          if (session.id === sessionID) workingModels.set(session.id, target)
           const message = `model-fallback: switched session ${session.id} from ${formatRef(failed)} to ${formatRef(target)}; failure: ${failure}`
           console.error(message)
-          await showInSession(session.id, message)
+          showInSession(session.id, message)
         } catch (switchError) {
           const message = `model-fallback: failed to switch session ${session.id} from ${formatRef(failed)} to ${formatRef(target)}: ${describeError(switchError)}; failure: ${failure}`
           console.error(message)
-          await showInSession(session.id, message)
+          showInSession(session.id, message)
         }
       }
 
@@ -472,19 +498,43 @@ export default Plugin.define({
      * tracked from step/retry events is authoritative; when nothing is tracked
      * fall back to the session's explicit or agent-configured model.
      */
-    async function resolveExecutionFailedModel(sessionID: string): Promise<ModelRef | undefined> {
+    async function resolveExecutionFailedModel(
+      sessionID: string,
+      session?: SessionLike,
+    ): Promise<ModelRef | undefined> {
       const tracked = workingModels.get(sessionID)
       if (tracked) return tracked
 
-      const session = await getSession(sessionID)
-      if (!session) return undefined
-      const explicit = toRef(session.model)
+      const current = session ?? (await getSession(sessionID))
+      if (!current) return undefined
+      const explicit = toRef(current.model)
       if (explicit) return explicit
-      if (typeof session.agent === "string") {
+      if (typeof current.agent === "string") {
         const agentModels = await loadAgentModels()
-        return agentModels.get(session.agent)
+        return agentModels.get(current.agent)
       }
       return undefined
+    }
+
+    /**
+     * A reactive failure is stale when its execution started on a model the
+     * session has already been switched away from: either the switch is still
+     * pending (no step/retry seen on the target yet) or the session's current
+     * explicit/designated model already differs from the failed model.
+     */
+    async function isStaleExecutionFailure(
+      sessionID: string,
+      session: SessionLike | undefined,
+      failed: ModelRef,
+    ): Promise<boolean> {
+      const pending = switchedAway.get(sessionID)
+      if (pending && sameRef(pending.from, failed) && !sameRef(pending.to, failed)) return true
+
+      if (!session) return false
+      let agentModels: ReadonlyMap<string, ModelRef> | undefined
+      if (typeof session.agent === "string") agentModels = await loadAgentModels()
+      const designated = designatedModel(session, agentModels ?? new Map())
+      return designated !== undefined && !sameRef(designated, failed)
     }
 
     // ---------------------------------------------------------------------
@@ -497,6 +547,13 @@ export default Plugin.define({
 
       const failed = toRef(event.model)
       if (!failed) return
+      const pending = switchedAway.get(sessionID)
+      if (pending && sameRef(pending.from, failed) && !sameRef(pending.to, failed)) {
+        // Failure of an execution that started before the session was switched;
+        // leave the retry decision untouched and do not walk the chain again.
+        return
+      }
+      if (pending) switchedAway.delete(sessionID)
       workingModels.set(sessionID, failed)
 
       const decision = event.decision
@@ -589,16 +646,26 @@ export default Plugin.define({
       )
     }
 
+    /** Remember recent event IDs so duplicate deliveries are ignored. */
+    function isDuplicateEvent(event: Record<string, any>): boolean {
+      const id = event.id
+      if (typeof id !== "string" || id.length === 0) return false
+      if (seenEventIDs.has(id)) return true
+      if (seenEventIDs.size >= 1000) {
+        const oldest = seenEventIDs.values().next().value
+        if (typeof oldest === "string") seenEventIDs.delete(oldest)
+      }
+      seenEventIDs.add(id)
+      return false
+    }
+
     async function handleEvent(event: any): Promise<void> {
       if (!isRecord(event)) return
-
-      const location = event.location
-      const ownDirectory = (ctx.location as { directory?: unknown } | undefined)?.directory
+      if (isDuplicateEvent(event)) return
       if (
-        isRecord(location) &&
-        typeof location.directory === "string" &&
-        typeof ownDirectory === "string" &&
-        location.directory !== ownDirectory
+        event.type !== "session.step.started" &&
+        event.type !== "session.deleted" &&
+        event.type !== "session.execution.failed"
       ) {
         return
       }
@@ -608,14 +675,46 @@ export default Plugin.define({
       const sessionID = typeof data.sessionID === "string" ? data.sessionID : ""
       if (!sessionID) return
 
+      // The event stream is shared by every plugin instance (one per
+      // Location). Only the instance owning the event's directory may act.
+      let sessionPromise: Promise<SessionLike | undefined> | undefined
+      const loadSession = (): Promise<SessionLike | undefined> => {
+        if (!sessionPromise) sessionPromise = getSession(sessionID)
+        return sessionPromise
+      }
+
+      const ownDirectory = locationDirectory(ctx?.location)
+      const eventDirectory = locationDirectory(event.location)
+      if (eventDirectory !== undefined) {
+        if (ownDirectory !== undefined && !directoriesEqual(eventDirectory, ownDirectory)) return
+      } else {
+        // `session.execution.failed` (and some other session events) carry no
+        // location; resolve the session's own location instead.
+        const session = await loadSession()
+        const sessionDirectory = locationDirectory(session?.location)
+        if (
+          ownDirectory !== undefined &&
+          sessionDirectory !== undefined &&
+          !directoriesEqual(sessionDirectory, ownDirectory)
+        ) {
+          return
+        }
+        // Without a known session we cannot prove ownership; only the purely
+        // local cleanup of `session.deleted` is still safe to apply.
+        if (!session && event.type !== "session.deleted") return
+      }
+
       switch (event.type) {
         case "session.step.started": {
           const ref = toRef(data.model)
           if (ref) workingModels.set(sessionID, ref)
+          const pending = switchedAway.get(sessionID)
+          if (pending && (!ref || !sameRef(ref, pending.from))) switchedAway.delete(sessionID)
           return
         }
         case "session.deleted":
           workingModels.delete(sessionID)
+          switchedAway.delete(sessionID)
           return
         case "session.execution.failed": {
           const error = data.error
@@ -623,7 +722,8 @@ export default Plugin.define({
           // provider failures (and never user aborts) participate in fallback.
           if (!isModelCallFailure(error) || isUserAbort(error)) return
 
-          const failed = await resolveExecutionFailedModel(sessionID)
+          const session = await loadSession()
+          const failed = await resolveExecutionFailedModel(sessionID, session)
           if (!failed) {
             warnOnce(
               `nomodel|${sessionID}|${errorType(error)}`,
@@ -632,6 +732,10 @@ export default Plugin.define({
             )
             return
           }
+
+          // A failure from an execution that started before an earlier switch
+          // must not push the already-switched session down the chain again.
+          if (await isStaleExecutionFailure(sessionID, session, failed)) return
 
           // The execution has already ended, so there is no retry decision to
           // set and no synthetic continue/resume message is sent. The switched
@@ -702,6 +806,35 @@ function describeCandidates(candidates: readonly FallbackCandidate[]): string {
 function toSession(value: unknown): SessionLike | undefined {
   if (!isRecord(value) || typeof value.id !== "string") return undefined
   return value as unknown as SessionLike
+}
+
+function locationDirectory(value: unknown): string | undefined {
+  if (!isRecord(value) || typeof value.directory !== "string") return undefined
+  return value.directory
+}
+
+/**
+ * Normalize a Location directory for comparison: Windows paths (drive-letter
+ * or UNC) and all paths on Windows are compared case-insensitively, with
+ * backslashes folded to slashes and trailing separators removed.
+ */
+function normalizeDirectory(directory: string): string {
+  let normalized = directory.trim().replace(/\\/g, "/")
+  const unc = normalized.startsWith("//")
+  normalized = normalized.replace(/\/{2,}/g, "/")
+  if (unc) normalized = `/${normalized}`
+  if (/^[a-zA-Z]:\/+$/.test(normalized)) {
+    normalized = `${normalized.slice(0, 2)}/`
+  } else {
+    while (normalized.length > 1 && normalized.endsWith("/")) normalized = normalized.slice(0, -1)
+  }
+  const windowsPath =
+    process.platform === "win32" || /^[a-zA-Z]:/.test(normalized) || normalized.startsWith("//")
+  return windowsPath ? normalized.toLowerCase() : normalized
+}
+
+function directoriesEqual(a: string, b: string): boolean {
+  return normalizeDirectory(a) === normalizeDirectory(b)
 }
 
 function describeError(error: unknown): string {
