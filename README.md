@@ -33,6 +33,14 @@ When a model call fails, the plugin intercepts the failure inside OpenCode's `re
 
 Local failures are typically caused by the current request or context (a rate limit, a content-policy block, context overflow, an invalid or truncated response, a request timeout). Global failures mean the provider or model itself is unusable (cannot connect, authentication, quota, provider-internal errors). Any `provider.*` type not listed above is treated as global, so new OpenCode error types keep the previous, wider recovery behaviour.
 
+## Logging
+
+All logs go to stderr with the `model-fallback:` prefix. Decision logs include the failure cause (`error.type`, `error.message`), the failure scope (`local` / `global`) and the retry `attempt`:
+
+- **Switch** — `switched session <id> from <failed> to <target>; failure: <type>: <message> [scope <scope>] (attempt <n>)`. A failed `switchModel` call is logged with the same failure details.
+- **Blocked switch** — one warning per session/model/reason for: no fallback configured after the model, conflicting fallbacks, invalid next entry, a fallback pointing back to the same model, an unavailable or cooling target, no eligible session (working and designated models do not both match the failed model), non-provider errors and user aborts. Each warning carries the same failure details.
+- **Native retry** — when the plugin deliberately leaves a retryable failure to OpenCode's native retries, nothing is logged.
+
 ## Install locally
 
 Clone the repository to a local directory:

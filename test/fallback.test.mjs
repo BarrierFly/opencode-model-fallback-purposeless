@@ -1348,6 +1348,82 @@ test("non-provider errors and user aborts are ignored", async () => {
   assert.deepEqual(event.decision, { retry: true, delay: 0 })
 })
 
+test("a switch logs the failure cause, scope and attempt", async () => {
+  const h = await createHarness({ fallbacks: [["a/one", "a/two"]] })
+  await h.step("s1", ref("a/one"))
+
+  const messages = await captureErrors(async () => {
+    await h.retry({ attempt: 11, error: LOCAL_ERROR })
+  })
+
+  const switched = messages.filter((message) => /switched session s1/.test(message))
+  assert.equal(switched.length, 1, `expected one switch log, got: ${JSON.stringify(messages)}`)
+  assert.ok(/provider\.rate-limit/.test(switched[0]), switched[0])
+  assert.ok(/429/.test(switched[0]), switched[0])
+  assert.ok(/scope local/.test(switched[0]), switched[0])
+  assert.ok(/attempt 11/.test(switched[0]), switched[0])
+})
+
+test("blocked fallbacks log the failure cause once per session/model/reason", async () => {
+  // No fallback configured for the failed model.
+  const h = await createHarness({ fallbacks: [["a/one", "a/two"]] })
+  await h.step("s1", ref("b/one"))
+  const none = await captureErrors(async () => {
+    await h.retry({ model: ref("b/one"), decision: { retry: false } })
+    await h.retry({ model: ref("b/one"), decision: { retry: false } })
+  })
+  const noneLogs = none.filter((message) => /not switching from b\/one/.test(message))
+  assert.equal(noneLogs.length, 1, JSON.stringify(none))
+  assert.ok(/no fallback model is configured/.test(noneLogs[0]), noneLogs[0])
+  assert.ok(/provider\.rate-limit/.test(noneLogs[0]), noneLogs[0])
+
+  // Non-provider errors and user aborts.
+  const h2 = await createHarness({ fallbacks: [["a/one", "a/two"]] })
+  await h2.step("s1", ref("a/one"))
+  const ignored = await captureErrors(async () => {
+    await h2.retry({ error: { type: "tool.execution", message: "tool failed" }, decision: { retry: false } })
+    await h2.retry({ error: { type: "tool.execution", message: "tool failed" }, decision: { retry: false } })
+  })
+  const ignoredLogs = ignored.filter((message) => /not switching from a\/one/.test(message))
+  assert.equal(ignoredLogs.length, 1, JSON.stringify(ignored))
+  assert.ok(/not a provider failure/.test(ignoredLogs[0]), ignoredLogs[0])
+  assert.ok(/tool\.execution/.test(ignoredLogs[0]), ignoredLogs[0])
+
+  const aborted = await captureErrors(async () => {
+    await h2.retry({ error: { type: "provider.aborted", message: "aborted by user" }, decision: { retry: false } })
+  })
+  const abortLogs = aborted.filter((message) => /not switching from a\/one/.test(message))
+  assert.equal(abortLogs.length, 1, JSON.stringify(aborted))
+  assert.ok(/user abort/.test(abortLogs[0]), abortLogs[0])
+
+  // No eligible session matches the failed model.
+  const h3 = await createHarness(
+    { fallbacks: [["a/one", "a/two"]] },
+    { sessions: [{ id: "s1", model: ref("b/one") }] },
+  )
+  await h3.step("s1", ref("a/one"))
+  const noSession = await captureErrors(async () => {
+    await h3.retry({ model: ref("a/one"), error: GLOBAL_ERROR, decision: { retry: false } })
+  })
+  const noSessionLogs = noSession.filter((message) => /not switching from a\/one to a\/two/.test(message))
+  assert.equal(noSessionLogs.length, 1, JSON.stringify(noSession))
+  assert.ok(/no eligible session/.test(noSessionLogs[0]), noSessionLogs[0])
+  assert.ok(/provider\.no-route/.test(noSessionLogs[0]), noSessionLogs[0])
+})
+
+test("native retries before a switch log nothing", async () => {
+  const h = await createHarness({ fallbacks: [["a/one", "a/two"]] })
+  await h.step("s1", ref("a/one"))
+
+  const messages = await captureErrors(async () => {
+    for (let attempt = 2; attempt <= 10; attempt += 1) {
+      await h.retry({ attempt })
+    }
+  })
+
+  assert.deepEqual(messages, [])
+})
+
 test("events from a different location are ignored", async () => {
   const h = await createHarness(
     { fallbacks: [["a/one", "a/two"]] },
