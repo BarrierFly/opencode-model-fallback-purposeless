@@ -1142,12 +1142,12 @@ function locationDirectory(value: unknown): string | undefined {
  * or UNC) and all paths on Windows are compared case-insensitively, with
  * backslashes folded to slashes and trailing separators removed.
  */
-function normalizeDirectory(directory: string): string {
+export function normalizeDirectory(directory: string): string {
   let normalized = directory.trim().replace(/\\/g, "/")
   const unc = normalized.startsWith("//")
   normalized = normalized.replace(/\/{2,}/g, "/")
   if (unc) normalized = `/${normalized}`
-  if (/^[a-zA-Z]:\/+$/.test(normalized)) {
+  if (/^[a-zA-Z]:(?:\/+)?$/.test(normalized)) {
     normalized = `${normalized.slice(0, 2)}/`
   } else {
     while (normalized.length > 1 && normalized.endsWith("/")) normalized = normalized.slice(0, -1)

@@ -1,7 +1,7 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 
-import plugin from "../src/index.ts"
+import plugin, { normalizeDirectory } from "../src/index.ts"
 import { resolveConfig, isInvalidModelMarker } from "../src/config.ts"
 import { failureScope, resolveFallback, sameRef } from "../src/fallback.ts"
 
@@ -1853,6 +1853,33 @@ test("native retries before a switch log nothing", async () => {
   })
 
   assert.deepEqual(messages, [])
+})
+
+test("normalizeDirectory folds Windows path boundary cases consistently", () => {
+  const cases = [
+    ["drive case and mixed separators", "C:\\Work/Sub\\Dir", "c:/work/sub/dir"],
+    ["drive case lowercase", "c:\\work\\sub\\dir", "c:/work/sub/dir"],
+    ["trailing slash", "C:\\Work\\Project\\", "c:/work/project"],
+    ["trailing forward slashes", "C:/Work/Project///", "c:/work/project"],
+    ["drive root trailing slash", "C:/", "c:/"],
+    ["bare lowercase drive", "c:", "c:/"],
+    ["bare uppercase drive", "C:", "c:/"],
+    ["drive root backslash", "C:\\", "c:/"],
+    ["UNC backslashes with trailing slash", "\\\\server\\share\\", "//server/share"],
+    ["UNC forward slashes", "//server/share", "//server/share"],
+    ["extended-length prefix forward slash", "//?/C:\\x", "//?/c:/x"],
+    ["extended-length prefix backslashes", "\\\\?\\C:\\x\\", "//?/c:/x"],
+  ]
+  for (const [label, input, expected] of cases) {
+    assert.equal(normalizeDirectory(input), expected, `${label}: ${JSON.stringify(input)}`)
+  }
+
+  // Equivalent spellings normalize to the same value.
+  assert.equal(normalizeDirectory("C:\\"), normalizeDirectory("c:"))
+  assert.equal(normalizeDirectory("c:"), normalizeDirectory("C:/"))
+  assert.equal(normalizeDirectory("C:\\Work\\Project\\"), normalizeDirectory("c:/work/project"))
+  assert.equal(normalizeDirectory("\\\\server\\share\\"), normalizeDirectory("//server/share"))
+  assert.equal(normalizeDirectory("//?/C:\\x"), normalizeDirectory("\\\\?\\C:\\x\\"))
 })
 
 test("events from a different location are ignored", async () => {
