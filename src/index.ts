@@ -143,7 +143,10 @@ export default Plugin.define({
      * entry is present belong to executions that started before the switch.
      */
     const switchedAway = new Map<string, { from: ModelRef; to: ModelRef }>()
-    const warned = new Set<string>()
+    /** Warned decision keys per session, cleared when a new execution starts. */
+    const warned = new Map<string, Set<string>>()
+    /** Successful fallback hops per session, cleared when a new execution starts. */
+    const hopCounts = new Map<string, number>()
     const controller = new AbortController()
 
     let retryRegistration: Disposable | undefined
@@ -152,9 +155,9 @@ export default Plugin.define({
     let eventLoop: Promise<void> | undefined
 
     /**
-     * Report a fallback decision once per session/model/reason, both to stderr
-     * (captured by the host process) and as a synthetic notice in the failed
-     * session's transcript.
+     * Report a fallback decision once per session/model/reason/source in the
+     * current execution, both to stderr (captured by the host process) and as
+     * a synthetic notice in the failed session's transcript.
      */
     function warnOnce(
       source: FallbackSource,
@@ -162,8 +165,14 @@ export default Plugin.define({
       sessionID: string,
       text: DecisionText,
     ): void {
-      if (warned.has(key)) return
-      warned.add(key)
+      const scopedKey = `${source}|${key}`
+      let sessionKeys = warned.get(sessionID)
+      if (sessionKeys?.has(scopedKey)) return
+      if (!sessionKeys) {
+        sessionKeys = new Set()
+        warned.set(sessionID, sessionKeys)
+      }
+      sessionKeys.add(scopedKey)
       console.error(text.stderr)
       showInSession(sessionID, text.transcript)
     }
@@ -543,6 +552,21 @@ export default Plugin.define({
         return undefined
       }
 
+      if ((hopCounts.get(sessionID) ?? 0) >= config.maxHops) {
+        warnOnce(
+          source,
+          `maxhops|${sessionID}|${formatRef(failed)}|${formatRef(target)}`,
+          sessionID,
+          decisionMessage(
+            source,
+            (f) =>
+              `model-fallback: not switching from ${formatRef(failed)} to ${formatRef(target)}: reached maxHops (${config.maxHops}); failure: ${f}`,
+            failure,
+          ),
+        )
+        return undefined
+      }
+
       const available = await listAvailable()
       if (!isAvailable(target, available)) {
         warnOnce(
@@ -614,7 +638,10 @@ export default Plugin.define({
           // Other switched sessions may still have an execution in flight on
           // the old model; their working model is updated when a new step or
           // retry event is observed, so stale failures cannot cascade.
-          if (session.id === sessionID) workingModels.set(session.id, target)
+          if (session.id === sessionID) {
+            workingModels.set(session.id, target)
+            hopCounts.set(sessionID, (hopCounts.get(sessionID) ?? 0) + 1)
+          }
           const message = decisionMessage(
             source,
             (f, transcript) =>
@@ -819,6 +846,7 @@ export default Plugin.define({
       const eventTypes = [
         "session.step.started",
         "session.deleted",
+        "session.execution.started",
         "session.execution.failed",
       ] as const
       const subscribe = ctx.event.subscribe.bind(ctx.event)
@@ -866,6 +894,7 @@ export default Plugin.define({
       if (
         event.type !== "session.step.started" &&
         event.type !== "session.deleted" &&
+        event.type !== "session.execution.started" &&
         event.type !== "session.execution.failed"
       ) {
         return
@@ -913,9 +942,15 @@ export default Plugin.define({
           if (pending && (!ref || !sameRef(ref, pending.from))) switchedAway.delete(sessionID)
           return
         }
+        case "session.execution.started":
+          warned.delete(sessionID)
+          hopCounts.delete(sessionID)
+          return
         case "session.deleted":
           workingModels.delete(sessionID)
           switchedAway.delete(sessionID)
+          warned.delete(sessionID)
+          hopCounts.delete(sessionID)
           return
         case "session.execution.failed": {
           const source: FallbackSource = "execution-failed"

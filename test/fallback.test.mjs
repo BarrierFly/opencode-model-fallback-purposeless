@@ -462,6 +462,20 @@ test("resolveConfig validates cooldownMs", () => {
   assert.ok(invalid.warnings.some((warning) => /cooldownMs must be a non-negative number/.test(warning)))
 })
 
+test("resolveConfig validates maxHops", () => {
+  assert.equal(resolveConfig({ fallbacks: [["a/one"]] }).config.maxHops, 20)
+  assert.equal(resolveConfig({ fallbacks: [["a/one"]], maxHops: 1 }).config.maxHops, 1)
+
+  for (const maxHops of [0, -1, 1.5, NaN, Infinity, "20"]) {
+    const invalid = resolveConfig({ fallbacks: [["a/one"]], maxHops })
+    assert.equal(invalid.config.maxHops, 20, String(maxHops))
+    assert.ok(
+      invalid.warnings.some((warning) => /maxHops must be a positive integer; using 20/.test(warning)),
+      String(maxHops),
+    )
+  }
+})
+
 test("isInvalidModelMarker trims and ignores case", () => {
   assert.equal(isInvalidModelMarker(""), true)
   assert.equal(isInvalidModelMarker("   "), true)
@@ -607,7 +621,7 @@ test("retry, context and compaction hooks are registered and the event stream is
   assert.equal(typeof h.hooks.get("compaction"), "function")
   assert.deepEqual(
     [...h.bus.types].sort(),
-    ["session.deleted", "session.execution.failed", "session.step.started"],
+    ["session.deleted", "session.execution.failed", "session.execution.started", "session.step.started"],
   )
 })
 
@@ -2208,6 +2222,112 @@ test("reactive fallback shows notices but does not resume when the switch fails"
     ),
     JSON.stringify(messages),
   )
+})
+
+test("blocked notices reset on session.execution.started and session.deleted, and are tagged per source", async () => {
+  const h = await createHarness({ fallbacks: [["a/one", "a/two"]] })
+  await h.step("s1", ref("b/one"))
+
+  const first = await captureErrors(async () => {
+    await h.retry({ model: ref("b/one"), decision: { retry: false } })
+    await h.retry({ model: ref("b/one"), decision: { retry: false } })
+  })
+  assert.equal(first.filter((message) => /not switching from b\/one/.test(message)).length, 1)
+
+  // The reactive path has its own source key, so it notifies once too.
+  const reactive = await captureErrors(async () => {
+    await h.executionFailed("s1", LOCAL_ERROR)
+    await h.executionFailed("s1", LOCAL_ERROR)
+  })
+  const reactiveWarnings = reactive.filter((message) => /not switching from b\/one/.test(message))
+  assert.equal(reactiveWarnings.length, 1, JSON.stringify(reactive))
+  assert.match(reactiveWarnings[0], /\(via execution\.failed\)$/)
+  assert.equal(syntheticNotices(h).length, 2)
+  assert.match(syntheticNotices(h)[0].text, /\(via retry hook\)$/)
+  assert.match(syntheticNotices(h)[1].text, /\(via execution\.failed\)$/)
+
+  // A new execution resets the per-session warned set.
+  await h.emit({ type: "session.execution.started", data: { sessionID: "s1" } })
+  const nextExecution = await captureErrors(async () => {
+    await h.retry({ model: ref("b/one"), decision: { retry: false } })
+    await h.retry({ model: ref("b/one"), decision: { retry: false } })
+  })
+  assert.equal(nextExecution.filter((message) => /not switching from b\/one/.test(message)).length, 1)
+  assert.equal(syntheticNotices(h).length, 3)
+
+  // session.deleted also resets it.
+  await h.emit({ type: "session.deleted", data: { sessionID: "s1" } })
+  const afterDelete = await captureErrors(async () => {
+    await h.retry({ model: ref("b/one"), decision: { retry: false } })
+  })
+  assert.equal(afterDelete.filter((message) => /not switching from b\/one/.test(message)).length, 1)
+  assert.equal(syntheticNotices(h).length, 4)
+})
+
+test("maxHops stops the chain per execution and resets on execution lifecycle events", async () => {
+  const models = ["a/one", "a/two", "a/three", "a/four", "a/five", "a/six"]
+  const h = await createHarness({ fallbacks: [models], maxHops: 2 }, { models })
+  await h.step("s1", ref("a/one"))
+
+  await h.executionFailed("s1", LOCAL_ERROR)
+  await h.executionFailed("s1", LOCAL_ERROR)
+  assert.deepEqual(h.switched.map((item) => item.model.id), ["two", "three"])
+
+  const blocked = await captureErrors(async () => {
+    await h.executionFailed("s1", LOCAL_ERROR)
+  })
+  assert.deepEqual(h.switched.map((item) => item.model.id), ["two", "three"])
+  assert.equal(syntheticTriggers(h).length, 2)
+  const limitNotice = syntheticNotices(h).at(-1)
+  assertNotice(limitNotice, "s1")
+  assert.match(limitNotice.text, /not switching from a\/three to a\/four: reached maxHops \(2\)/)
+  assert.match(limitNotice.text, /provider\.rate-limit/)
+  assert.match(limitNotice.text, /scope local/)
+  assert.match(limitNotice.text, /\(via execution\.failed\)$/)
+  assert.doesNotMatch(limitNotice.text, /session s1/)
+  assert.ok(
+    blocked.some(
+      (message) =>
+        /reached maxHops \(2\)/.test(message) &&
+        /provider\.rate-limit/.test(message) &&
+        /\(via execution\.failed\)$/.test(message),
+    ),
+    JSON.stringify(blocked),
+  )
+
+  // A new execution gets a fresh hop budget.
+  await h.emit({ type: "session.execution.started", data: { sessionID: "s1" } })
+  await h.executionFailed("s1", LOCAL_ERROR)
+  assert.deepEqual(h.switched.map((item) => item.model.id), ["two", "three", "four"])
+  await h.executionFailed("s1", LOCAL_ERROR)
+  assert.deepEqual(h.switched.map((item) => item.model.id), ["two", "three", "four", "five"])
+
+  // session.deleted also resets the hop counter.
+  const deleted = await createHarness({ fallbacks: [models], maxHops: 1 }, { models })
+  await deleted.step("s1", ref("a/one"))
+  await deleted.executionFailed("s1", LOCAL_ERROR)
+  await captureErrors(async () => {
+    await deleted.executionFailed("s1", LOCAL_ERROR)
+  })
+  assert.deepEqual(deleted.switched.map((item) => item.model.id), ["two"])
+  await deleted.emit({ type: "session.deleted", data: { sessionID: "s1" } })
+  await deleted.step("s1", ref("a/two"))
+  await deleted.executionFailed("s1", LOCAL_ERROR)
+  assert.deepEqual(deleted.switched.map((item) => item.model.id), ["two", "three"])
+})
+
+test("the default maxHops caps a session at 20 switches", async () => {
+  const models = []
+  for (let i = 0; i <= 21; i += 1) models.push(`p/m${i}`)
+  const h = await createHarness({ fallbacks: [models] }, { models })
+  await h.step("s1", ref("p/m0"))
+
+  const messages = await captureErrors(async () => {
+    for (let i = 0; i < 21; i += 1) await h.executionFailed("s1", LOCAL_ERROR)
+  })
+  assert.equal(h.switched.length, 20)
+  assert.equal(h.switched.at(-1).model.id, "m20")
+  assert.ok(messages.some((message) => /reached maxHops \(20\)/.test(message)), JSON.stringify(messages))
 })
 
 test("the event subscription resubscribes after ending and after errors", async () => {

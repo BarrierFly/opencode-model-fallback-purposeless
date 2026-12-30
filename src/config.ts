@@ -43,6 +43,7 @@ export type FallbackChain = ChainEntry[]
 export interface FallbackConfig {
   fallbacks: FallbackChain[]
   cooldownMs: number
+  maxHops: number
 }
 
 export interface ConfigResult {
@@ -51,6 +52,7 @@ export interface ConfigResult {
 }
 
 export const DEFAULT_COOLDOWN_MS = 5 * 60 * 1000
+export const DEFAULT_MAX_HOPS = 20
 
 /**
  * Parse a model reference such as `provider/model`, `provider/model#variant`,
@@ -94,10 +96,24 @@ export function resolveConfig(raw: unknown): ConfigResult {
     }
   }
 
+  let maxHops = DEFAULT_MAX_HOPS
+  if (options.maxHops !== undefined) {
+    if (
+      typeof options.maxHops === "number" &&
+      Number.isInteger(options.maxHops) &&
+      options.maxHops > 0
+    ) {
+      maxHops = options.maxHops
+    } else {
+      warnings.push(`maxHops must be a positive integer; using ${DEFAULT_MAX_HOPS}`)
+    }
+  }
+
   return {
     config: {
       fallbacks,
       cooldownMs,
+      maxHops,
     },
     warnings,
   }
