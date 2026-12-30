@@ -591,11 +591,12 @@ test("resolveFallback returns invalid when the only next entry is invalid", () =
 // Retry hook interception
 // ---------------------------------------------------------------------------
 
-test("retry and context hooks are registered and the event stream is subscribed", async () => {
+test("retry, context and compaction hooks are registered and the event stream is subscribed", async () => {
   const h = await createHarness({ fallbacks: [["a/one", "a/two"]] })
 
   assert.equal(typeof h.hooks.get("retry"), "function")
   assert.equal(typeof h.hooks.get("context"), "function")
+  assert.equal(typeof h.hooks.get("compaction"), "function")
   assert.deepEqual(
     [...h.bus.types].sort(),
     ["session.deleted", "session.execution.failed", "session.step.started"],
@@ -2091,10 +2092,12 @@ test("missing event API logs a warning but the retry hook still intercepts failu
   )
 })
 
-test("the context hook removes only the resume trigger and keeps notices", async () => {
+test("the context and compaction hooks remove the resume trigger and notices", async () => {
   const h = await createHarness({ fallbacks: [["a/one", "a/two"]] })
   const contextHook = h.hooks.get("context")
+  const compactionHook = h.hooks.get("compaction")
   assert.equal(typeof contextHook, "function")
+  assert.equal(typeof compactionHook, "function")
 
   const trigger = {
     role: "user",
@@ -2103,7 +2106,7 @@ test("the context hook removes only the resume trigger and keeps notices", async
   }
   const notice = {
     role: "user",
-    content: "model-fallback: switched session s1 from a/one to a/two",
+    content: "model-fallback: switched from a/one to a/two",
     metadata: { "model-fallback": { notice: true } },
   }
   const nonTriggerFlag = {
@@ -2118,19 +2121,21 @@ test("the context hook removes only the resume trigger and keeps notices", async
   }
   const plain = { role: "user", content: "hello" }
 
-  const event = {
-    sessionID: "s1",
-    messages: [trigger, notice, plain, nonTriggerFlag, otherPluginTrigger],
-  }
-  await contextHook(event)
-  assert.deepEqual(event.messages, [notice, plain, nonTriggerFlag, otherPluginTrigger])
+  for (const hook of [contextHook, compactionHook]) {
+    const event = {
+      sessionID: "s1",
+      messages: [trigger, notice, plain, nonTriggerFlag, otherPluginTrigger],
+    }
+    await hook(event)
+    assert.deepEqual(event.messages, [plain, nonTriggerFlag, otherPluginTrigger])
 
-  // Without a trigger the messages array is left untouched.
-  const untouched = { sessionID: "s1", messages: [notice, plain, otherPluginTrigger] }
-  const originalMessages = untouched.messages
-  await contextHook(untouched)
-  assert.equal(untouched.messages, originalMessages)
-  assert.deepEqual(untouched.messages, [notice, plain, otherPluginTrigger])
+    // Without our synthetic messages the array is left untouched.
+    const untouched = { sessionID: "s1", messages: [plain, otherPluginTrigger] }
+    const originalMessages = untouched.messages
+    await hook(untouched)
+    assert.equal(untouched.messages, originalMessages)
+    assert.deepEqual(untouched.messages, [plain, otherPluginTrigger])
+  }
 })
 
 test("reactive fallback shows a notice but does not resume an archived failed session", async () => {
@@ -2167,15 +2172,16 @@ test("reactive fallback shows notices but does not resume when the switch fails"
   assert.ok(messages.some((message) => /failed to switch session s1/.test(message)), JSON.stringify(messages))
 })
 
-test("cleanup stops the event subscription and disposes the retry and context hooks", async () => {
+test("cleanup stops the event subscription and disposes the retry, context and compaction hooks", async () => {
   const h = await createHarness({ fallbacks: [["a/one", "a/two"]] })
 
   await h.cleanup()
 
-  assert.deepEqual(h.disposed, ["retry", "context"])
+  assert.deepEqual(h.disposed, ["retry", "context", "compaction"])
   assert.equal(h.bus.signal?.aborted, true)
   assert.equal(h.hooks.has("retry"), false)
   assert.equal(h.hooks.has("context"), false)
+  assert.equal(h.hooks.has("compaction"), false)
 
   // Events and retries after cleanup are not handled.
   await h.step("s1", ref("a/one"))

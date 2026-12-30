@@ -37,9 +37,10 @@
  *   tree (root + descendants), but only for sessions whose working and
  *   designated models both equal the failed model.
  * - Fallback decisions (switches, switch failures and blocked switches) are
- *   written to stderr and also shown as a synthetic message in the failed or
- *   switched session's transcript (`resume: false`, never resumes a turn). The
- *   context hook hides only the reactive resume trigger, never these notices.
+ *   written to stderr and also shown as a synthetic message in the failed
+ *   session's transcript (`resume: false`, never resumes a turn). The context
+ *   and compaction hooks hide both the reactive resume trigger and these
+ *   notices, so the model never sees either.
  * - Recently failed models are cooled down for `cooldownMs` (default 5 min),
  *   but only when a switch actually happens.
  */
@@ -128,6 +129,7 @@ export default Plugin.define({
 
     let retryRegistration: Disposable | undefined
     let contextRegistration: Disposable | undefined
+    let compactionRegistration: Disposable | undefined
     let eventLoop: Promise<void> | undefined
 
     /**
@@ -650,19 +652,27 @@ export default Plugin.define({
     }
 
     // ---------------------------------------------------------------------
-    // Context hook: hide our own resume trigger from the model request.
+    // Context and compaction hooks: hide our own synthetic messages (resume
+    // triggers and fallback notices) from model requests and compaction input.
     // ---------------------------------------------------------------------
+    const stripOwnHiddenMessages = (event: any) => {
+      if (!isRecord(event) || !Array.isArray(event.messages)) return
+      const messages = event.messages
+      if (!messages.some(isOwnHiddenMessage)) return
+      event.messages = messages.filter((message: unknown) => !isOwnHiddenMessage(message))
+    }
     if (typeof ctx?.session?.hook === "function") {
       try {
-        const registration = await ctx.session.hook("context", (event: any) => {
-          if (!isRecord(event) || !Array.isArray(event.messages)) return
-          const messages = event.messages
-          if (!messages.some(isOwnTriggerMessage)) return
-          event.messages = messages.filter((message: unknown) => !isOwnTriggerMessage(message))
-        })
+        const registration = await ctx.session.hook("context", stripOwnHiddenMessages)
         if (registration) contextRegistration = registration
       } catch (error) {
         console.error(`model-fallback: could not register context hook: ${describeError(error)}`)
+      }
+      try {
+        const registration = await ctx.session.hook("compaction", stripOwnHiddenMessages)
+        if (registration) compactionRegistration = registration
+      } catch (error) {
+        console.error(`model-fallback: could not register compaction hook: ${describeError(error)}`)
       }
     }
 
@@ -846,6 +856,14 @@ export default Plugin.define({
           console.error(`model-fallback: failed to dispose context hook: ${describeError(error)}`)
         }
       }
+
+      if (compactionRegistration) {
+        try {
+          await compactionRegistration.dispose?.()
+        } catch (error) {
+          console.error(`model-fallback: failed to dispose compaction hook: ${describeError(error)}`)
+        }
+      }
     }
   },
 })
@@ -922,9 +940,13 @@ function isRecord(value: unknown): value is Record<string, any> {
   return typeof value === "object" && value !== null
 }
 
-/** Whether a context message is a synthetic resume trigger injected by this plugin. */
-function isOwnTriggerMessage(value: unknown): boolean {
+/**
+ * Whether a request message is one of this plugin's synthetic messages: a
+ * resume trigger or a fallback decision notice. Neither belongs in model or
+ * compaction input.
+ */
+function isOwnHiddenMessage(value: unknown): boolean {
   if (!isRecord(value) || !isRecord(value.metadata)) return false
   const marker = value.metadata[TRIGGER_KEY]
-  return isRecord(marker) && marker.trigger === true
+  return isRecord(marker) && (marker.trigger === true || marker.notice === true)
 }
