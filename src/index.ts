@@ -89,8 +89,19 @@ interface FallbackOutcome {
   shouldForceRetry: boolean
 }
 
+type FallbackSource = "retry-hook" | "execution-failed"
+
+/** Decision text rendered for stderr (full detail) and transcript (converged). */
+interface DecisionText {
+  stderr: string
+  transcript: string
+}
+
 const SESSION_PAGE_LIMIT = 100
 const MAX_SESSION_PAGES = 1000
+
+/** Raw error message limit shown in transcript notices (stderr keeps 200). */
+const TRANSCRIPT_MESSAGE_LIMIT = 80
 
 /** Metadata key and text of the synthetic message that wakes a session after a reactive switch. */
 const TRIGGER_KEY = "model-fallback"
@@ -137,11 +148,16 @@ export default Plugin.define({
      * (captured by the host process) and as a synthetic notice in the failed
      * session's transcript.
      */
-    function warnOnce(key: string, sessionID: string, message: string): void {
+    function warnOnce(
+      source: FallbackSource,
+      key: string,
+      sessionID: string,
+      text: DecisionText,
+    ): void {
       if (warned.has(key)) return
       warned.add(key)
-      console.error(message)
-      showInSession(sessionID, message)
+      console.error(text.stderr)
+      showInSession(sessionID, text.transcript)
     }
 
     /**
@@ -378,55 +394,88 @@ export default Plugin.define({
       failed: ModelRef
       error: unknown
       attempt?: number
+      source: FallbackSource
     }): Promise<FallbackOutcome | undefined> {
-      const { sessionID, failed, error, attempt } = input
+      const { sessionID, failed, error, attempt, source } = input
 
       if (!isModelCallFailure(error)) {
+        const failure = failureText(error)
         warnOnce(
+          source,
           `ignored|${sessionID}|${formatRef(failed)}|${errorType(error)}`,
           sessionID,
-          `model-fallback: not switching from ${formatRef(failed)}: error ${describeFailure(error)} is not a provider failure`,
+          decisionMessage(
+            source,
+            (f) =>
+              `model-fallback: not switching from ${formatRef(failed)}: error ${f} is not a provider failure`,
+            failure,
+          ),
         )
         return undefined
       }
       if (isUserAbort(error)) {
+        const failure = failureText(error)
         warnOnce(
+          source,
           `abort|${sessionID}|${formatRef(failed)}|${errorType(error)}`,
           sessionID,
-          `model-fallback: not switching from ${formatRef(failed)}: error ${describeFailure(error)} is a user abort`,
+          decisionMessage(
+            source,
+            (f) =>
+              `model-fallback: not switching from ${formatRef(failed)}: error ${f} is a user abort`,
+            failure,
+          ),
         )
         return undefined
       }
 
       const scope = failureScope(error)
-      const failure = `${describeFailure(error, scope)}${attempt === undefined ? "" : ` (attempt ${attempt})`}`
+      const failure = failureText(error, scope, attempt)
 
       const now = Date.now()
       const resolution = resolveFallback(config.fallbacks, failed)
 
       if (resolution.kind === "none") {
         warnOnce(
+          source,
           `none|${sessionID}|${formatRef(failed)}`,
           sessionID,
-          `model-fallback: not switching from ${formatRef(failed)}: no fallback model is configured after it; failure: ${failure}`,
+          decisionMessage(
+            source,
+            (f) =>
+              `model-fallback: not switching from ${formatRef(failed)}: no fallback model is configured after it; failure: ${f}`,
+            failure,
+          ),
         )
         return undefined
       }
 
       if (resolution.kind === "conflict") {
         warnOnce(
+          source,
           `conflict|${sessionID}|${formatRef(failed)}`,
           sessionID,
-          `model-fallback: ${formatRef(failed)} has conflicting fallbacks: ${describeCandidates(resolution.candidates)}; not switching; failure: ${failure}`,
+          decisionMessage(
+            source,
+            (f) =>
+              `model-fallback: ${formatRef(failed)} has conflicting fallbacks: ${describeCandidates(resolution.candidates)}; not switching; failure: ${f}`,
+            failure,
+          ),
         )
         return undefined
       }
 
       if (resolution.kind === "invalid") {
         warnOnce(
+          source,
           `invalid|${sessionID}|${formatRef(failed)}`,
           sessionID,
-          `model-fallback: the fallback for ${formatRef(failed)} is not a usable model (${describeCandidates(resolution.candidates)}); not switching; failure: ${failure}`,
+          decisionMessage(
+            source,
+            (f) =>
+              `model-fallback: the fallback for ${formatRef(failed)} is not a usable model (${describeCandidates(resolution.candidates)}); not switching; failure: ${f}`,
+            failure,
+          ),
         )
         return undefined
       }
@@ -434,9 +483,15 @@ export default Plugin.define({
       const target = resolution.ref
       if (sameRef(target, failed)) {
         warnOnce(
+          source,
           `self|${sessionID}|${formatRef(failed)}`,
           sessionID,
-          `model-fallback: not switching from ${formatRef(failed)}: the configured fallback points to the same model; failure: ${failure}`,
+          decisionMessage(
+            source,
+            (f) =>
+              `model-fallback: not switching from ${formatRef(failed)}: the configured fallback points to the same model; failure: ${f}`,
+            failure,
+          ),
         )
         return undefined
       }
@@ -444,17 +499,29 @@ export default Plugin.define({
       const available = await listAvailable()
       if (!isAvailable(target, available)) {
         warnOnce(
+          source,
           `unavailable|${sessionID}|${formatRef(failed)}|${formatRef(target)}`,
           sessionID,
-          `model-fallback: no available fallback model for ${formatRef(failed)}; ${formatRef(target)} is unavailable; failure: ${failure}`,
+          decisionMessage(
+            source,
+            (f) =>
+              `model-fallback: no available fallback model for ${formatRef(failed)}; ${formatRef(target)} is unavailable; failure: ${f}`,
+            failure,
+          ),
         )
         return undefined
       }
       if (cooldowns.isCooling(target, now)) {
         warnOnce(
+          source,
           `cooling|${sessionID}|${formatRef(failed)}|${formatRef(target)}`,
           sessionID,
-          `model-fallback: no available fallback model for ${formatRef(failed)}; ${formatRef(target)} is cooling down; failure: ${failure}`,
+          decisionMessage(
+            source,
+            (f) =>
+              `model-fallback: no available fallback model for ${formatRef(failed)}; ${formatRef(target)} is cooling down; failure: ${f}`,
+            failure,
+          ),
         )
         return undefined
       }
@@ -501,21 +568,41 @@ export default Plugin.define({
           // the old model; their working model is updated when a new step or
           // retry event is observed, so stale failures cannot cascade.
           if (session.id === sessionID) workingModels.set(session.id, target)
-          const message = `model-fallback: switched session ${session.id} from ${formatRef(failed)} to ${formatRef(target)}; failure: ${failure}`
-          console.error(message)
-          showInSession(session.id, message)
+          const message = decisionMessage(
+            source,
+            (f, transcript) =>
+              transcript
+                ? `model-fallback: switched from ${formatRef(failed)} to ${formatRef(target)}; failure: ${f}`
+                : `model-fallback: switched session ${session.id} from ${formatRef(failed)} to ${formatRef(target)}; failure: ${f}`,
+            failure,
+          )
+          console.error(message.stderr)
+          if (session.id === sessionID) showInSession(sessionID, message.transcript)
         } catch (switchError) {
-          const message = `model-fallback: failed to switch session ${session.id} from ${formatRef(failed)} to ${formatRef(target)}: ${describeError(switchError)}; failure: ${failure}`
-          console.error(message)
-          showInSession(session.id, message)
+          const message = decisionMessage(
+            source,
+            (f, transcript) =>
+              transcript
+                ? `model-fallback: failed to switch from ${formatRef(failed)} to ${formatRef(target)}: ${describeError(switchError)}; failure: ${f}`
+                : `model-fallback: failed to switch session ${session.id} from ${formatRef(failed)} to ${formatRef(target)}: ${describeError(switchError)}; failure: ${f}`,
+            failure,
+          )
+          console.error(message.stderr)
+          if (session.id === sessionID) showInSession(sessionID, message.transcript)
         }
       }
 
       if (switched.size === 0) {
         warnOnce(
+          source,
           `noswitch|${sessionID}|${formatRef(failed)}|${formatRef(target)}`,
           sessionID,
-          `model-fallback: not switching from ${formatRef(failed)} to ${formatRef(target)}: no eligible session (working and designated models must both match the failed model); failure: ${failure}`,
+          decisionMessage(
+            source,
+            (f) =>
+              `model-fallback: not switching from ${formatRef(failed)} to ${formatRef(target)}: no eligible session (working and designated models must both match the failed model); failure: ${f}`,
+            failure,
+          ),
         )
       }
 
@@ -616,6 +703,7 @@ export default Plugin.define({
         failed,
         error: event.error,
         attempt,
+        source: "retry-hook",
       })
       if (!outcome || !outcome.shouldForceRetry) return
 
@@ -790,6 +878,7 @@ export default Plugin.define({
           switchedAway.delete(sessionID)
           return
         case "session.execution.failed": {
+          const source: FallbackSource = "execution-failed"
           const error = data.error
           // Normal tool/permission/etc. failures end an execution too; only
           // provider failures (and never user aborts) participate in fallback.
@@ -798,10 +887,19 @@ export default Plugin.define({
           const session = await loadSession()
           const failed = await resolveExecutionFailedModel(sessionID, session)
           if (!failed) {
+            const failure = failureText(error, failureScope(error))
             warnOnce(
+              source,
               `nomodel|${sessionID}|${errorType(error)}`,
               sessionID,
-              `model-fallback: not switching session ${sessionID} after a failed execution: no working or designated model is known; failure: ${describeFailure(error, failureScope(error))}`,
+              decisionMessage(
+                source,
+                (f, transcript) =>
+                  transcript
+                    ? `model-fallback: not switching after a failed execution: no working or designated model is known; failure: ${f}`
+                    : `model-fallback: not switching session ${sessionID} after a failed execution: no working or designated model is known; failure: ${f}`,
+                failure,
+              ),
             )
             return
           }
@@ -815,7 +913,7 @@ export default Plugin.define({
           // the target) and is not archived, wake it with a hidden synthetic
           // trigger so the failed step continues on the new model without the
           // user having to confirm anything.
-          const outcome = await applyFallback({ sessionID, failed, error })
+          const outcome = await applyFallback({ sessionID, failed, error, source })
           if (!outcome || !outcome.shouldForceRetry) return
           if (session?.time?.archived) return
           resumeAfterSwitch(sessionID)
@@ -880,11 +978,39 @@ function errorType(error: unknown): string {
 }
 
 /** Human-readable failure cause used in fallback decision logs. */
-function describeFailure(error: unknown, scope?: string): string {
-  if (!isRecord(error)) return String(error)
+function describeFailure(error: unknown, scope?: string, messageLimit = 200): string {
+  if (!isRecord(error)) return truncateText(String(error), messageLimit)
   const message = typeof error.message === "string" ? error.message.trim() : ""
-  const text = message.length > 200 ? `${message.slice(0, 197)}...` : message
+  const text = truncateText(message, messageLimit)
   return `${errorType(error)}${text ? `: ${text}` : ""}${scope ? ` [scope ${scope}]` : ""}`
+}
+
+function truncateText(text: string, maxLength: number): string {
+  return text.length > maxLength ? `${text.slice(0, maxLength - 3)}...` : text
+}
+
+function failureText(error: unknown, scope?: string, attempt?: number): DecisionText {
+  const attemptSuffix = attempt === undefined ? "" : ` (attempt ${attempt})`
+  return {
+    stderr: `${describeFailure(error, scope)}${attemptSuffix}`,
+    transcript: `${describeFailure(error, scope, TRANSCRIPT_MESSAGE_LIMIT)}${attemptSuffix}`,
+  }
+}
+
+function sourceLabel(source: FallbackSource): string {
+  return source === "retry-hook" ? "retry hook" : "execution.failed"
+}
+
+function decisionMessage(
+  source: FallbackSource,
+  render: (failure: string, transcript: boolean) => string,
+  failure: DecisionText,
+): DecisionText {
+  const suffix = ` (via ${sourceLabel(source)})`
+  return {
+    stderr: `${render(failure.stderr, false)}${suffix}`,
+    transcript: `${render(failure.transcript, true)}${suffix}`,
+  }
 }
 
 function describeCandidates(candidates: readonly FallbackCandidate[]): string {
