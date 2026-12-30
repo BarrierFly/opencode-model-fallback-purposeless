@@ -78,6 +78,7 @@ interface SessionLike {
   parentID?: string | null
   agent?: string
   model?: unknown
+  metadata?: unknown
   location?: SessionLocation
   time?: SessionTime
 }
@@ -106,6 +107,14 @@ const TRANSCRIPT_MESSAGE_LIMIT = 80
 /** Metadata key and text of the synthetic message that wakes a session after a reactive switch. */
 const TRIGGER_KEY = "model-fallback"
 const TRIGGER_TEXT = "[model-fallback] resume"
+
+/**
+ * Cross-plugin contract with abort-confirm: `session.metadata["model-fallback"]`
+ * carries `{ claim: { state: "switching" | "declined", at: epochMs } }`. Claims
+ * are not cleared explicitly; a claim older than this TTL is treated as absent.
+ * Changing this value must be synchronized with abort-confirm.
+ */
+const CLAIM_TTL_MS = 30_000
 
 /**
  * OpenCode 2.6.x's retry hook reports the first failure of a model call as
@@ -180,6 +189,45 @@ export default Plugin.define({
           metadata: { [TRIGGER_KEY]: { notice: true } },
           resume: false,
         })
+        if (isRecord(result) && typeof (result as { then?: unknown }).then === "function") {
+          void Promise.resolve(result).catch(logFailure)
+        }
+      } catch (error) {
+        logFailure(error)
+      }
+    }
+
+    /**
+     * Publish a claim on the session metadata for peer plugins such as
+     * abort-confirm. Read-modify-write from the loaded session snapshot; there
+     * is no transaction, so a concurrent write of a different metadata key by
+     * another plugin can theoretically overwrite one side. The worst case is a
+     * lost claim, in which the peer falls back to showing its dialog (safe).
+     * Fire-and-forget: failures only go to stderr and never block the loop.
+     */
+    function writeClaim(
+      sessionID: string,
+      session: SessionLike | undefined,
+      state: "switching" | "declined",
+    ): void {
+      if (typeof ctx?.session?.update !== "function") return
+      if (!session) return
+      const existing = isRecord(session.metadata) ? session.metadata : {}
+      const previous = isRecord(existing[TRIGGER_KEY]) ? existing[TRIGGER_KEY] : {}
+      const metadata = {
+        ...existing,
+        [TRIGGER_KEY]: {
+          ...previous,
+          claim: { state, at: Date.now() },
+        },
+      }
+      const logFailure = (error: unknown) => {
+        console.error(
+          `model-fallback: could not write fallback claim for session ${sessionID}: ${describeError(error)}`,
+        )
+      }
+      try {
+        const result = ctx.session.update({ sessionID, metadata })
         if (isRecord(result) && typeof (result as { then?: unknown }).then === "function") {
           void Promise.resolve(result).catch(logFailure)
         }
@@ -908,12 +956,19 @@ export default Plugin.define({
           // must not push the already-switched session down the chain again.
           if (await isStaleExecutionFailure(sessionID, session, failed)) return
 
+          // Tell peer plugins that a fallback decision is in flight before any
+          // work is done, so they can hold their dialog meanwhile.
+          writeClaim(sessionID, session, "switching")
+
           // The execution has already ended, so there is no retry decision to
           // set. When the failed session was switched (or already designates
           // the target) and is not archived, wake it with a hidden synthetic
           // trigger so the failed step continues on the new model without the
           // user having to confirm anything.
           const outcome = await applyFallback({ sessionID, failed, error, source })
+          const continueOnTarget =
+            outcome !== undefined && (outcome.failedSessionSwitched || outcome.shouldForceRetry)
+          writeClaim(sessionID, session, continueOnTarget ? "switching" : "declined")
           if (!outcome || !outcome.shouldForceRetry) return
           if (session?.time?.archived) return
           resumeAfterSwitch(sessionID)

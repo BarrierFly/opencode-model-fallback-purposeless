@@ -160,6 +160,7 @@ async function createHarness(options = {}, testOptions = {}) {
   const hooks = new Map()
   const switched = []
   const synthetic = []
+  const metadataUpdates = []
   const disposed = []
   const bus = testOptions.bus ?? createEventBus()
   const setupErrors = []
@@ -191,6 +192,12 @@ async function createHarness(options = {}, testOptions = {}) {
               if (testOptions.syntheticError) throw new Error(testOptions.syntheticError)
               synthetic.push(input)
             },
+      update: async (input) => {
+        if (testOptions.updateError) throw new Error(testOptions.updateError)
+        metadataUpdates.push(input)
+        const session = sessions.get(input.sessionID)
+        if (session && input.metadata) session.metadata = { ...input.metadata }
+      },
       list: async ({ limit = 100, cursor } = {}) => {
         if (testOptions.sessionListError) throw new Error(testOptions.sessionListError)
         const all = [...sessions.values()]
@@ -298,6 +305,7 @@ async function createHarness(options = {}, testOptions = {}) {
     sessions,
     switched,
     synthetic,
+    metadataUpdates,
     disposed,
     setupErrors,
     cleanup,
@@ -2218,6 +2226,104 @@ test("reactive fallback shows notices but does not resume when the switch fails"
   assert.ok(
     messages.some(
       (message) => /failed to switch session s1/.test(message) && /\(via execution\.failed\)$/.test(message),
+    ),
+    JSON.stringify(messages),
+  )
+})
+
+test("reactive fallback writes a switching claim, refreshes it on success and preserves other metadata", async () => {
+  const h = await createHarness(
+    { fallbacks: [["a/one", "a/two"]] },
+    {
+      sessions: [
+        {
+          id: "s1",
+          metadata: { other: { keep: true }, "model-fallback": { keep: 1 } },
+        },
+      ],
+    },
+  )
+  await h.step("s1", ref("a/one"))
+  await h.executionFailed("s1", LOCAL_ERROR)
+
+  assert.equal(h.metadataUpdates.length, 2, JSON.stringify(h.metadataUpdates))
+  const first = h.metadataUpdates[0]
+  assert.equal(first.sessionID, "s1")
+  assert.deepEqual(first.metadata.other, { keep: true })
+  assert.equal(first.metadata["model-fallback"].keep, 1)
+  assert.equal(first.metadata["model-fallback"].claim.state, "switching")
+  assert.equal(typeof first.metadata["model-fallback"].claim.at, "number")
+  const second = h.metadataUpdates[1]
+  assert.equal(second.metadata["model-fallback"].claim.state, "switching")
+  assert.ok(second.metadata["model-fallback"].claim.at >= first.metadata["model-fallback"].claim.at)
+  const stored = h.sessions.get("s1").metadata
+  assert.equal(stored["model-fallback"].claim.state, "switching")
+  assert.deepEqual(stored.other, { keep: true })
+
+  // The retry hook path never writes a claim.
+  const hook = await createHarness({ fallbacks: [["a/one", "a/two"]] })
+  await hook.step("s1", ref("a/one"))
+  const event = await hook.retry({ decision: { retry: false } })
+  assert.deepEqual(event.decision, { retry: true, delay: 0 })
+  assert.equal(hook.metadataUpdates.length, 0)
+})
+
+test("reactive fallback writes a declined claim when the fallback cannot continue", async () => {
+  const blocked = await createHarness({ fallbacks: [["a/one", "a/two"]] })
+  await blocked.step("s1", ref("b/one"))
+  await blocked.executionFailed("s1", LOCAL_ERROR)
+  assert.equal(blocked.metadataUpdates.length, 2)
+  assert.equal(blocked.metadataUpdates[0].metadata["model-fallback"].claim.state, "switching")
+  assert.equal(blocked.metadataUpdates[1].metadata["model-fallback"].claim.state, "declined")
+
+  const failing = await createHarness(
+    { fallbacks: [["a/one", "a/two"]] },
+    { switchError: "switch rejected" },
+  )
+  await failing.step("s1", ref("a/one"))
+  await failing.executionFailed("s1", LOCAL_ERROR)
+  assert.equal(failing.metadataUpdates.length, 2)
+  assert.equal(failing.metadataUpdates[1].metadata["model-fallback"].claim.state, "declined")
+})
+
+test("stale failures do not write a claim", async () => {
+  const h = await createHarness(
+    { fallbacks: [["a/one", "a/two", "a/three"]] },
+    { sessions: [{ id: "r1" }, { id: "c1", parentID: "r1" }] },
+  )
+  await h.step("r1", ref("a/one"))
+  await h.step("c1", ref("a/one"))
+  await h.executionFailed("c1", GLOBAL_ERROR)
+  assert.deepEqual(
+    h.metadataUpdates.map((item) => item.sessionID),
+    ["c1", "c1"],
+  )
+
+  await h.executionFailed("r1", GLOBAL_ERROR)
+  assert.deepEqual(
+    h.metadataUpdates.map((item) => item.sessionID),
+    ["c1", "c1"],
+  )
+})
+
+test("a failing claim write is logged and never blocks reactive fallback", async () => {
+  const h = await createHarness(
+    { fallbacks: [["a/one", "a/two"]] },
+    { updateError: "metadata write rejected" },
+  )
+  await h.step("s1", ref("a/one"))
+  const messages = await captureErrors(async () => {
+    await h.executionFailed("s1", LOCAL_ERROR)
+    await new Promise((resolve) => setImmediate(resolve))
+  })
+
+  assert.equal(h.switched.length, 1)
+  assert.equal(h.metadataUpdates.length, 0)
+  assert.equal(syntheticNotices(h).length, 1)
+  assert.equal(syntheticTriggers(h).length, 1)
+  assert.ok(
+    messages.some((message) =>
+      /could not write fallback claim for session s1: metadata write rejected/.test(message),
     ),
     JSON.stringify(messages),
   )
