@@ -2043,27 +2043,6 @@ test("a synthetic call that never resolves does not block retries or later event
   assertResumeTrigger(calls[4], "s1")
 })
 
-test("duplicate event IDs are ignored", async () => {
-  const h = await createHarness(
-    { fallbacks: [["a/one", "a/two", "a/three"]] },
-    { sessions: [{ id: "s1" }] },
-  )
-  await h.step("s1", ref("a/one"))
-
-  const event = {
-    id: "evt-1",
-    type: "session.execution.failed",
-    data: { sessionID: "s1", error: LOCAL_ERROR },
-  }
-  await h.emit(event)
-  await h.emit(event)
-
-  assert.deepEqual(h.switched, [{ sessionID: "s1", model: ref("a/two") }])
-  assert.equal(h.synthetic.length, 2)
-  assertNotice(h.synthetic[0], "s1")
-  assertResumeTrigger(h.synthetic[1], "s1")
-})
-
 test("session.deleted clears the tracked working model", async () => {
   const h = await createHarness(
     { fallbacks: [["a/one", "a/two"]] },
@@ -2229,6 +2208,71 @@ test("reactive fallback shows notices but does not resume when the switch fails"
     ),
     JSON.stringify(messages),
   )
+})
+
+test("the event subscription resubscribes after ending and after errors", async () => {
+  const bus = createEventBus()
+  let calls = 0
+  const flaky = {
+    subscribe(options) {
+      calls += 1
+      if (calls === 1) {
+        return {
+          [Symbol.asyncIterator]() {
+            return this
+          },
+          next: () => Promise.resolve({ done: true, value: undefined }),
+          return: () => Promise.resolve({ done: true, value: undefined }),
+        }
+      }
+      if (calls === 2) throw new Error("stream unavailable")
+      return bus.subscribe(options)
+    },
+    emit(event) {
+      bus.emit(event)
+    },
+    idle() {
+      return bus.idle()
+    },
+    get types() {
+      return bus.types
+    },
+    get signal() {
+      return bus.signal
+    },
+  }
+
+  const messages = []
+  const original = console.error
+  console.error = (...args) => messages.push(args.map(String).join(" "))
+  let h
+  try {
+    h = await createHarness({ fallbacks: [["a/one", "a/two"]] }, { bus: flaky, sessions: [{ id: "s1" }] })
+    await withTimeout(
+      (async () => {
+        while (calls < 3 || !bus.types) await new Promise((resolve) => setTimeout(resolve, 10))
+      })(),
+      2000,
+      "event subscription did not reconnect",
+    )
+    await h.step("s1", ref("a/one"))
+    await h.executionFailed("s1", LOCAL_ERROR)
+  } finally {
+    if (h) await h.cleanup()
+    console.error = original
+  }
+
+  assert.equal(calls, 3)
+  const allMessages = [...h.setupErrors, ...messages]
+  assert.ok(
+    allMessages.some((message) => /event subscription ended; resubscribing/.test(message)),
+    JSON.stringify(allMessages),
+  )
+  assert.ok(
+    messages.some((message) => /event subscription stopped: stream unavailable; resubscribing/.test(message)),
+    JSON.stringify(messages),
+  )
+  assert.deepEqual(h.switched, [{ sessionID: "s1", model: ref("a/two") }])
 })
 
 test("reactive fallback writes a switching claim, refreshes it on success and preserves other metadata", async () => {

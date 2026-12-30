@@ -144,7 +144,6 @@ export default Plugin.define({
      */
     const switchedAway = new Map<string, { from: ModelRef; to: ModelRef }>()
     const warned = new Set<string>()
-    const seenEventIDs = new Set<string>()
     const controller = new AbortController()
 
     let retryRegistration: Disposable | undefined
@@ -822,55 +821,48 @@ export default Plugin.define({
         "session.deleted",
         "session.execution.failed",
       ] as const
+      const subscribe = ctx.event.subscribe.bind(ctx.event)
 
-      let iterator: AsyncIterable<unknown> | undefined
-      try {
-        iterator = ctx.event.subscribe({ types: eventTypes, signal: controller.signal })
-      } catch (error) {
-        console.error(`model-fallback: could not subscribe to events: ${describeError(error)}`)
-      }
-
-      if (iterator) {
-        const stream = iterator
-        eventLoop = (async () => {
+      eventLoop = (async () => {
+        let attempt = 0
+        while (!controller.signal.aborted) {
           try {
-            for await (const event of stream) {
+            const iterator = subscribe({
+              types: eventTypes,
+              signal: controller.signal,
+            } as any)
+            for await (const event of iterator as AsyncIterable<unknown>) {
               if (controller.signal.aborted) break
+              attempt = 0
               try {
                 await handleEvent(event as any)
               } catch (error) {
                 console.error(`model-fallback: failed to handle event: ${describeError(error)}`)
               }
             }
+            if (controller.signal.aborted) break
+            console.error("model-fallback: event subscription ended; resubscribing")
           } catch (error) {
-            if (!controller.signal.aborted) {
-              console.error(`model-fallback: event subscription stopped: ${describeError(error)}`)
-            }
+            if (controller.signal.aborted) break
+            const reason = describeError(error)
+            console.error(
+              attempt === 0
+                ? `model-fallback: could not subscribe to events: ${reason}; retrying`
+                : `model-fallback: event subscription stopped: ${reason}; resubscribing`,
+            )
           }
-        })()
-      }
+          attempt += 1
+          await wait(Math.min(5_000, 100 * 2 ** Math.min(attempt - 1, 6)), controller.signal)
+        }
+      })()
     } else {
       console.error(
         "model-fallback: event API unavailable; working-model tracking and reactive fallback are limited",
       )
     }
 
-    /** Remember recent event IDs so duplicate deliveries are ignored. */
-    function isDuplicateEvent(event: Record<string, any>): boolean {
-      const id = event.id
-      if (typeof id !== "string" || id.length === 0) return false
-      if (seenEventIDs.has(id)) return true
-      if (seenEventIDs.size >= 1000) {
-        const oldest = seenEventIDs.values().next().value
-        if (typeof oldest === "string") seenEventIDs.delete(oldest)
-      }
-      seenEventIDs.add(id)
-      return false
-    }
-
     async function handleEvent(event: any): Promise<void> {
       if (!isRecord(event)) return
-      if (isDuplicateEvent(event)) return
       if (
         event.type !== "session.step.started" &&
         event.type !== "session.deleted" &&
@@ -1115,6 +1107,21 @@ function directoriesEqual(a: string, b: string): boolean {
 function describeError(error: unknown): string {
   if (error instanceof Error) return error.message
   return String(error)
+}
+
+/** Sleeps for `ms`, resolving early when the signal aborts. */
+function wait(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal.aborted) return resolve()
+    let timer: ReturnType<typeof setTimeout>
+    const done = () => {
+      clearTimeout(timer)
+      signal.removeEventListener("abort", done)
+      resolve()
+    }
+    timer = setTimeout(done, ms)
+    signal.addEventListener("abort", done, { once: true })
+  })
 }
 
 function isRecord(value: unknown): value is Record<string, any> {
