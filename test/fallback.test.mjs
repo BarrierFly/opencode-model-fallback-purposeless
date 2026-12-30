@@ -161,6 +161,7 @@ async function createHarness(options = {}, testOptions = {}) {
   const switched = []
   const synthetic = []
   const metadataUpdates = []
+  const listCalls = []
   const disposed = []
   const bus = testOptions.bus ?? createEventBus()
   const setupErrors = []
@@ -169,7 +170,7 @@ async function createHarness(options = {}, testOptions = {}) {
 
   const ctx = {
     options,
-    location: { directory: testOptions.directory ?? "C:/work" },
+    location: testOptions.noLocation ? undefined : { directory: testOptions.directory ?? "C:/work" },
     session: {
       hook: async (name, fn) => {
         hooks.set(name, fn)
@@ -198,7 +199,9 @@ async function createHarness(options = {}, testOptions = {}) {
         const session = sessions.get(input.sessionID)
         if (session && input.metadata) session.metadata = { ...input.metadata }
       },
-      list: async ({ limit = 100, cursor } = {}) => {
+      list: async (input = {}) => {
+        listCalls.push(input)
+        const { limit = 100, cursor } = input
         if (testOptions.sessionListError) throw new Error(testOptions.sessionListError)
         const all = [...sessions.values()]
         const start = cursor ? Number(cursor) : 0
@@ -306,6 +309,7 @@ async function createHarness(options = {}, testOptions = {}) {
     switched,
     synthetic,
     metadataUpdates,
+    listCalls,
     disposed,
     setupErrors,
     cleanup,
@@ -1479,6 +1483,32 @@ test("pagination collects the entire session tree", async () => {
   )
 })
 
+test("session tree listing is filtered by the instance location directory", async () => {
+  const h = await createHarness(
+    { fallbacks: [["a/one", "a/two"]] },
+    { directory: "C:\\Work\\Project", sessions: [{ id: "r1" }, { id: "c1", parentID: "r1" }] },
+  )
+  await h.step("r1", ref("a/one"))
+  await h.step("c1", ref("a/one"))
+  await h.retry({ sessionID: "c1", decision: { retry: false }, error: GLOBAL_ERROR })
+
+  assert.ok(h.listCalls.length > 0)
+  assert.ok(h.listCalls.every((input) => input.directory === "C:\\Work\\Project"))
+  assert.equal(h.switched.length, 2)
+
+  const noLocation = await createHarness(
+    { fallbacks: [["a/one", "a/two"]] },
+    { noLocation: true, sessions: [{ id: "r1" }, { id: "c1", parentID: "r1" }] },
+  )
+  await noLocation.step("r1", ref("a/one"))
+  await noLocation.step("c1", ref("a/one"))
+  await noLocation.retry({ sessionID: "c1", decision: { retry: false }, error: GLOBAL_ERROR })
+
+  assert.ok(noLocation.listCalls.length > 0)
+  assert.ok(noLocation.listCalls.every((input) => !("directory" in input)))
+  assert.equal(noLocation.switched.length, 2)
+})
+
 // ---------------------------------------------------------------------------
 // Failure classification and robustness
 // ---------------------------------------------------------------------------
@@ -2328,6 +2358,26 @@ test("the default maxHops caps a session at 20 switches", async () => {
   assert.equal(h.switched.length, 20)
   assert.equal(h.switched.at(-1).model.id, "m20")
   assert.ok(messages.some((message) => /reached maxHops \(20\)/.test(message)), JSON.stringify(messages))
+})
+
+test("slow event handling logs a warning with the event type, session id and duration", async () => {
+  const h = await createHarness({ fallbacks: [["a/one", "a/two"]] })
+  const originalNow = Date.now
+  let calls = 0
+  Date.now = () => (calls++ === 0 ? 1000 : 6000)
+  try {
+    const messages = await captureErrors(async () => {
+      await h.step("s1", ref("a/one"))
+    })
+    assert.ok(
+      messages.some((message) =>
+        /slow event handling for session\.step\.started \(session s1\): 5000ms/.test(message),
+      ),
+      JSON.stringify(messages),
+    )
+  } finally {
+    Date.now = originalNow
+  }
 })
 
 test("the event subscription resubscribes after ending and after errors", async () => {

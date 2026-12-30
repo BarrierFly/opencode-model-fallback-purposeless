@@ -101,6 +101,9 @@ interface DecisionText {
 const SESSION_PAGE_LIMIT = 100
 const MAX_SESSION_PAGES = 1000
 
+/** Log a warning when handling one event takes longer than this. */
+const SLOW_EVENT_THRESHOLD_MS = 1000
+
 /** Raw error message limit shown in transcript notices (stderr keeps 200). */
 const TRANSCRIPT_MESSAGE_LIMIT = 80
 
@@ -311,12 +314,14 @@ export default Plugin.define({
       const seenCursors = new Set<string>()
       let cursor: string | undefined
       let pages = 0
+      const directory = locationDirectory(ctx?.location)
 
       while (pages < MAX_SESSION_PAGES) {
         pages += 1
         const result = await ctx.session.list({
           limit: SESSION_PAGE_LIMIT,
           order: "asc",
+          ...(directory !== undefined ? { directory } : {}),
           ...(cursor ? { cursor } : {}),
         })
         const data = Array.isArray(result)
@@ -891,6 +896,23 @@ export default Plugin.define({
 
     async function handleEvent(event: any): Promise<void> {
       if (!isRecord(event)) return
+      const startedAt = Date.now()
+      try {
+        await processEvent(event)
+      } finally {
+        const elapsed = Date.now() - startedAt
+        if (elapsed > SLOW_EVENT_THRESHOLD_MS) {
+          const type = typeof event.type === "string" ? event.type : "unknown"
+          const data = isRecord(event.data) ? event.data : undefined
+          const sessionID = typeof data?.sessionID === "string" ? data.sessionID : "unknown"
+          console.error(
+            `model-fallback: slow event handling for ${type} (session ${sessionID}): ${elapsed}ms`,
+          )
+        }
+      }
+    }
+
+    async function processEvent(event: any): Promise<void> {
       if (
         event.type !== "session.step.started" &&
         event.type !== "session.deleted" &&
