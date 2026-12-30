@@ -25,8 +25,11 @@
  *   after OpenCode's retry budget is spent, are observed through
  *   `session.execution.failed`. For provider failures (never user aborts) the
  *   same switch logic runs reactively, updating the session model and tracking
- *   state for the next execution. It does not set a retry decision and does not
- *   resume the failed step.
+ *   state. When the failed session was switched (or its designated model is
+ *   already the target) and the session is not archived, the plugin sends a
+ *   synthetic `[model-fallback] resume` message so the host starts a new
+ *   execution on the new model. A `context` hook strips that trigger message
+ *   from the model request; the model never sees it.
  * - Failures are classified by scope. Request/context-local failures (rate
  *   limits, content filters, invalid requests/outputs, timeouts) switch only
  *   the failed agent's session. Provider-wide failures (no route, transport,
@@ -34,9 +37,9 @@
  *   tree (root + descendants), but only for sessions whose working and
  *   designated models both equal the failed model.
  * - Fallback decisions (switches, switch failures and blocked switches) are
- *   reported as a synthetic message in the failed session (or the switched
- *   session), so they appear in the transcript; the same text still goes to
- *   stderr.
+ *   written to stderr and also shown as a synthetic message in the failed or
+ *   switched session's transcript (`resume: false`, never resumes a turn). The
+ *   context hook hides only the reactive resume trigger, never these notices.
  * - Recently failed models are cooled down for `cooldownMs` (default 5 min),
  *   but only when a switch actually happens.
  */
@@ -88,6 +91,10 @@ interface FallbackOutcome {
 const SESSION_PAGE_LIMIT = 100
 const MAX_SESSION_PAGES = 1000
 
+/** Metadata key and text of the synthetic message that wakes a session after a reactive switch. */
+const TRIGGER_KEY = "model-fallback"
+const TRIGGER_TEXT = "[model-fallback] resume"
+
 /**
  * OpenCode 2.6.x's retry hook reports the first failure of a model call as
  * attempt 2 (attempt 1 is the initial call). When the failed session switches
@@ -120,12 +127,13 @@ export default Plugin.define({
     const controller = new AbortController()
 
     let retryRegistration: Disposable | undefined
+    let contextRegistration: Disposable | undefined
     let eventLoop: Promise<void> | undefined
 
     /**
      * Report a fallback decision once per session/model/reason, both to stderr
-     * (captured by the host process) and as a synthetic message in the failed
-     * session itself, so the user sees it in the transcript.
+     * (captured by the host process) and as a synthetic notice in the failed
+     * session's transcript.
      */
     function warnOnce(key: string, sessionID: string, message: string): void {
       if (warned.has(key)) return
@@ -151,7 +159,45 @@ export default Plugin.define({
           sessionID,
           text: message,
           description: "model-fallback",
+          metadata: { [TRIGGER_KEY]: { notice: true } },
           resume: false,
+        })
+        if (isRecord(result) && typeof (result as { then?: unknown }).then === "function") {
+          void Promise.resolve(result).catch(logFailure)
+        }
+      } catch (error) {
+        logFailure(error)
+      }
+    }
+
+    /**
+     * Start a new execution on the newly switched model by admitting a
+     * synthetic trigger message. The `context` hook removes the trigger before
+     * the request reaches the model.
+     *
+     * `session.synthetic` may wait until a busy session drains, so the call is
+     * never awaited by the event handler: it is fire-and-forget, and both
+     * synchronous throws and rejected promises are logged.
+     */
+    function resumeAfterSwitch(sessionID: string): void {
+      if (controller.signal.aborted) return
+      if (typeof ctx?.session?.synthetic !== "function") {
+        console.error(
+          `model-fallback: could not resume session ${sessionID} after model switch: session.synthetic is unavailable`,
+        )
+        return
+      }
+      const logFailure = (error: unknown) => {
+        console.error(
+          `model-fallback: could not resume session ${sessionID} after model switch: ${describeError(error)}`,
+        )
+      }
+      try {
+        const result = ctx.session.synthetic({
+          sessionID,
+          text: TRIGGER_TEXT,
+          description: "model-fallback: resuming after model switch",
+          metadata: { [TRIGGER_KEY]: { trigger: true } },
         })
         if (isRecord(result) && typeof (result as { then?: unknown }).then === "function") {
           void Promise.resolve(result).catch(logFailure)
@@ -604,6 +650,23 @@ export default Plugin.define({
     }
 
     // ---------------------------------------------------------------------
+    // Context hook: hide our own resume trigger from the model request.
+    // ---------------------------------------------------------------------
+    if (typeof ctx?.session?.hook === "function") {
+      try {
+        const registration = await ctx.session.hook("context", (event: any) => {
+          if (!isRecord(event) || !Array.isArray(event.messages)) return
+          const messages = event.messages
+          if (!messages.some(isOwnTriggerMessage)) return
+          event.messages = messages.filter((message: unknown) => !isOwnTriggerMessage(message))
+        })
+        if (registration) contextRegistration = registration
+      } catch (error) {
+        console.error(`model-fallback: could not register context hook: ${describeError(error)}`)
+      }
+    }
+
+    // ---------------------------------------------------------------------
     // Event subscription: working-model tracking plus reactive fallback for
     // executions that already failed (retry budget spent / hook bypassed).
     // ---------------------------------------------------------------------
@@ -738,9 +801,14 @@ export default Plugin.define({
           if (await isStaleExecutionFailure(sessionID, session, failed)) return
 
           // The execution has already ended, so there is no retry decision to
-          // set and no synthetic continue/resume message is sent. The switched
-          // model applies to the next execution of the session.
-          await applyFallback({ sessionID, failed, error })
+          // set. When the failed session was switched (or already designates
+          // the target) and is not archived, wake it with a hidden synthetic
+          // trigger so the failed step continues on the new model without the
+          // user having to confirm anything.
+          const outcome = await applyFallback({ sessionID, failed, error })
+          if (!outcome || !outcome.shouldForceRetry) return
+          if (session?.time?.archived) return
+          resumeAfterSwitch(sessionID)
           return
         }
         default:
@@ -768,6 +836,14 @@ export default Plugin.define({
           await retryRegistration.dispose?.()
         } catch (error) {
           console.error(`model-fallback: failed to dispose retry hook: ${describeError(error)}`)
+        }
+      }
+
+      if (contextRegistration) {
+        try {
+          await contextRegistration.dispose?.()
+        } catch (error) {
+          console.error(`model-fallback: failed to dispose context hook: ${describeError(error)}`)
         }
       }
     }
@@ -844,4 +920,11 @@ function describeError(error: unknown): string {
 
 function isRecord(value: unknown): value is Record<string, any> {
   return typeof value === "object" && value !== null
+}
+
+/** Whether a context message is a synthetic resume trigger injected by this plugin. */
+function isOwnTriggerMessage(value: unknown): boolean {
+  if (!isRecord(value) || !isRecord(value.metadata)) return false
+  const marker = value.metadata[TRIGGER_KEY]
+  return isRecord(marker) && marker.trigger === true
 }

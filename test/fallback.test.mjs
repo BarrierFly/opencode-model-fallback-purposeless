@@ -342,6 +342,31 @@ function withTimeout(promise, ms, message) {
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer))
 }
 
+function assertResumeTrigger(input, sessionID) {
+  assert.deepEqual(input, {
+    sessionID,
+    text: "[model-fallback] resume",
+    description: "model-fallback: resuming after model switch",
+    metadata: { "model-fallback": { trigger: true } },
+  })
+}
+
+function assertNotice(input, sessionID) {
+  assert.equal(input.sessionID, sessionID)
+  assert.equal(typeof input.text, "string")
+  assert.equal(input.description, "model-fallback")
+  assert.deepEqual(input.metadata, { "model-fallback": { notice: true } })
+  assert.equal(input.resume, false)
+}
+
+function syntheticNotices(h) {
+  return h.synthetic.filter((item) => item.metadata?.["model-fallback"]?.notice === true)
+}
+
+function syntheticTriggers(h) {
+  return h.synthetic.filter((item) => item.metadata?.["model-fallback"]?.trigger === true)
+}
+
 // ---------------------------------------------------------------------------
 // Configuration parsing
 // ---------------------------------------------------------------------------
@@ -566,10 +591,11 @@ test("resolveFallback returns invalid when the only next entry is invalid", () =
 // Retry hook interception
 // ---------------------------------------------------------------------------
 
-test("retry hook is registered and subscribes to working-model and execution-failure events", async () => {
+test("retry and context hooks are registered and the event stream is subscribed", async () => {
   const h = await createHarness({ fallbacks: [["a/one", "a/two"]] })
 
   assert.equal(typeof h.hooks.get("retry"), "function")
+  assert.equal(typeof h.hooks.get("context"), "function")
   assert.deepEqual(
     [...h.bus.types].sort(),
     ["session.deleted", "session.execution.failed", "session.step.started"],
@@ -655,17 +681,25 @@ test("execution failure after retry budget exhaustion switches and continues fro
 
   await h.executionFailed("s1", LOCAL_ERROR)
   assert.deepEqual(h.switched, [{ sessionID: "s1", model: ref("b/one") }])
-  assert.equal(h.synthetic.length, 1)
-  assert.equal(h.synthetic[0].sessionID, "s1")
-  assert.equal(h.synthetic[0].resume, false)
+  assert.equal(h.synthetic.length, 2, JSON.stringify(h.synthetic))
+  assertNotice(h.synthetic[0], "s1")
   assert.match(h.synthetic[0].text, /switched session s1 from a\/one to b\/one/)
   assert.match(h.synthetic[0].text, /scope local/)
+  assertResumeTrigger(h.synthetic[1], "s1")
+  assert.notEqual(h.synthetic[1].resume, false)
 
   // The tracked working model is b/one now, so the next failure walks on to c/one.
   await h.executionFailed("s1", LOCAL_ERROR)
   assert.deepEqual(h.switched.map((item) => item.model), [ref("b/one"), ref("c/one")])
+  assertNotice(h.synthetic[2], "s1")
+  assertResumeTrigger(h.synthetic[3], "s1")
   await h.executionFailed("s1", LOCAL_ERROR)
   assert.deepEqual(h.switched.map((item) => item.model), [ref("b/one"), ref("c/one"), ref("d/one")])
+  assert.equal(h.synthetic.length, 6)
+  assertNotice(h.synthetic[4], "s1")
+  assertResumeTrigger(h.synthetic[5], "s1")
+  assert.equal(syntheticNotices(h).length, 3)
+  assert.equal(syntheticTriggers(h).length, 3)
 })
 
 test("a chain longer than the former 10-slot limit keeps walking on successive failures", async () => {
@@ -959,10 +993,9 @@ test("a rate-limited failed session switches only itself, not the rest of the se
   await h.executionFailed("c1", LOCAL_ERROR)
 
   assert.deepEqual(h.switched, [{ sessionID: "c1", model: ref("a/two") }])
-  assert.equal(h.synthetic.length, 1)
-  assert.equal(h.synthetic[0].sessionID, "c1")
-  assert.equal(h.synthetic[0].resume, false)
-  assert.match(h.synthetic[0].text, /scope local/)
+  assert.equal(h.synthetic.length, 2)
+  assertNotice(h.synthetic[0], "c1")
+  assertResumeTrigger(h.synthetic[1], "c1")
 })
 
 test("a global failure in session.execution.failed switches the whole session tree reactively", async () => {
@@ -980,11 +1013,18 @@ test("a global failure in session.execution.failed switches the whole session tr
     h.switched.map((item) => item.sessionID).sort(),
     ["c1", "r1"],
   )
+  // Every switched session gets a transcript notice, but only the failed
+  // session c1 is resumed; sibling r1 is switched but not woken.
+  assert.equal(h.synthetic.length, 3, JSON.stringify(h.synthetic))
   assert.deepEqual(
-    h.synthetic.map((item) => item.sessionID).sort(),
+    syntheticNotices(h).map((item) => item.sessionID).sort(),
     ["c1", "r1"],
   )
-  assert.ok(h.synthetic.every((item) => item.resume === false))
+  assert.deepEqual(
+    syntheticTriggers(h).map((item) => item.sessionID),
+    ["c1"],
+  )
+  for (const notice of syntheticNotices(h)) assertNotice(notice, notice.sessionID)
 
   // Only the failed session is immediately tracked as working on a/two; the
   // sibling r1 is switched too but has not executed on a/two yet, so a later
@@ -1041,11 +1081,40 @@ test("reactive fallback marks cooldowns like the retry hook", async () => {
     await h.step("s1", ref("b/two"))
     await h.executionFailed("s1", LOCAL_ERROR)
     assert.deepEqual(h.switched, [{ sessionID: "s1", model: ref("c/one") }])
+    assert.equal(h.synthetic.length, 2)
+    assertNotice(h.synthetic[0], "s1")
+    assertResumeTrigger(h.synthetic[1], "s1")
 
     await h.step("s1", ref("a/one"))
     const event = await h.retry({ model: ref("a/one"), decision: { retry: false } })
     assert.deepEqual(event.decision, { retry: false })
     assert.equal(h.switched.length, 1, "b/two is cooling and must not be selected")
+    assert.equal(h.synthetic.length, 3, "blocked retry shows a notice but no resume trigger")
+    assertNotice(h.synthetic[2], "s1")
+    assert.match(h.synthetic[2].text, /cooling down/)
+    assert.equal(syntheticTriggers(h).length, 1, "blocked retry must not trigger a resume")
+
+    // Reactive path is blocked by the cooling target too: notice, no switch, no resume.
+    const reactive = await createHarness({
+      fallbacks: [
+        ["b/two", "c/one"],
+        ["a/one", "b/two"],
+      ],
+      cooldownMs: 60_000,
+    })
+    await reactive.step("s1", ref("b/two"))
+    await reactive.executionFailed("s1", LOCAL_ERROR)
+    assert.deepEqual(reactive.switched, [{ sessionID: "s1", model: ref("c/one") }])
+    assert.equal(reactive.synthetic.length, 2)
+    assertNotice(reactive.synthetic[0], "s1")
+    assertResumeTrigger(reactive.synthetic[1], "s1")
+    await reactive.step("s1", ref("a/one"))
+    await reactive.executionFailed("s1", LOCAL_ERROR)
+    assert.equal(reactive.switched.length, 1, "b/two is cooling and must not be selected")
+    assert.equal(reactive.synthetic.length, 3, "blocked reactive fallback shows a notice but no resume")
+    assertNotice(reactive.synthetic[2], "s1")
+    assert.match(reactive.synthetic[2].text, /cooling down/)
+    assert.equal(syntheticTriggers(reactive).length, 1, "blocked reactive fallback must not resume")
   })
 })
 
@@ -1433,15 +1502,15 @@ test("a switch logs the failure cause, scope and attempt", async () => {
   assert.ok(/scope local/.test(switched[0]), switched[0])
   assert.ok(/attempt 11/.test(switched[0]), switched[0])
 
-  // The same decision is shown in the switched session, as a non-resuming notice.
+  // The decision is also shown as a non-resuming synthetic notice in the
+  // switched session; the retry hook path sends no resume trigger.
   assert.equal(h.synthetic.length, 1, JSON.stringify(h.synthetic))
-  assert.equal(h.synthetic[0].sessionID, "s1")
+  assertNotice(h.synthetic[0], "s1")
   assert.equal(h.synthetic[0].text, switched[0])
-  assert.equal(h.synthetic[0].resume, false)
-  assert.equal(h.synthetic[0].description, "model-fallback")
+  assert.equal(syntheticTriggers(h).length, 0)
 })
 
-test("a global switch notifies every switched session in its own transcript", async () => {
+test("a global switch logs and shows a notice in every switched session without resume triggers", async () => {
   const h = await createHarness(
     { fallbacks: [["a/one", "a/two"]] },
     { sessions: [{ id: "r1" }, { id: "c1", parentID: "r1" }] },
@@ -1449,42 +1518,79 @@ test("a global switch notifies every switched session in its own transcript", as
   await h.step("r1", ref("a/one"))
   await h.step("c1", ref("a/one"))
 
-  await h.retry({ sessionID: "r1", attempt: 11, decision: { retry: false }, error: GLOBAL_ERROR })
+  const messages = await captureErrors(async () => {
+    await h.retry({ sessionID: "r1", attempt: 11, decision: { retry: false }, error: GLOBAL_ERROR })
+  })
 
-  assert.deepEqual(
-    h.synthetic.map((item) => item.sessionID).sort(),
-    ["c1", "r1"],
-  )
+  assert.equal(messages.filter((message) => /switched session (r1|c1)/.test(message)).length, 2, JSON.stringify(messages))
+  assert.equal(h.synthetic.length, 2, JSON.stringify(h.synthetic))
+  assert.deepEqual(h.synthetic.map((item) => item.sessionID).sort(), ["c1", "r1"])
+  assert.ok(h.synthetic.every((item) => item.metadata?.["model-fallback"]?.notice === true))
   assert.ok(h.synthetic.every((item) => item.resume === false))
+  for (const notice of h.synthetic) assertNotice(notice, notice.sessionID)
+  assert.equal(syntheticTriggers(h).length, 0)
   assert.deepEqual(h.switched.map((item) => item.sessionID).sort(), ["c1", "r1"])
 })
 
-test("blocked and failed switches are shown in the failed session", async () => {
+test("blocked and failed switches are logged and shown as synthetic notices", async () => {
   const h = await createHarness({ fallbacks: [["a/one", "a/two"]] })
   await h.step("s1", ref("b/one"))
-  await h.retry({ model: ref("b/one"), decision: { retry: false } })
+  const blocked = await captureErrors(async () => {
+    await h.retry({ model: ref("b/one"), decision: { retry: false } })
+  })
   assert.equal(h.synthetic.length, 1, JSON.stringify(h.synthetic))
-  assert.equal(h.synthetic[0].sessionID, "s1")
-  assert.ok(/no fallback model is configured after it/.test(h.synthetic[0].text), h.synthetic[0].text)
-  assert.ok(/provider\.rate-limit/.test(h.synthetic[0].text), h.synthetic[0].text)
+  assertNotice(h.synthetic[0], "s1")
+  assert.match(h.synthetic[0].text, /no fallback model is configured after it/)
+  assert.match(h.synthetic[0].text, /provider\.rate-limit/)
+  assert.equal(syntheticTriggers(h).length, 0)
+  const noneLog = blocked.find((message) => /no fallback model is configured after it/.test(message))
+  assert.ok(noneLog, JSON.stringify(blocked))
+  assert.ok(/provider\.rate-limit/.test(noneLog), noneLog)
 
   const failing = await createHarness(
     { fallbacks: [["a/one", "a/two"]] },
     { switchError: "switch rejected" },
   )
   await failing.step("s1", ref("a/one"))
-  await failing.retry({ decision: { retry: false } })
+  const failedMessages = await captureErrors(async () => {
+    await failing.retry({ decision: { retry: false } })
+  })
+  assert.equal(failing.synthetic.length, 2, JSON.stringify(failing.synthetic))
+  assert.ok(failing.synthetic.every((item) => item.sessionID === "s1"))
+  assert.ok(failing.synthetic.every((item) => item.metadata?.["model-fallback"]?.notice === true))
+  assert.ok(failing.synthetic.every((item) => item.resume === false))
+  for (const notice of failing.synthetic) assertNotice(notice, "s1")
   const failureNotice = failing.synthetic.find((item) => /failed to switch session s1/.test(item.text))
   assert.ok(failureNotice, JSON.stringify(failing.synthetic))
-  assert.equal(failureNotice.sessionID, "s1")
   assert.ok(/switch rejected/.test(failureNotice.text), failureNotice.text)
   assert.ok(
     failing.synthetic.some((item) => /no eligible session/.test(item.text)),
     JSON.stringify(failing.synthetic),
   )
+  assert.equal(syntheticTriggers(failing).length, 0)
+  const failureLog = failedMessages.find((message) => /failed to switch session s1/.test(message))
+  assert.ok(failureLog, JSON.stringify(failedMessages))
+  assert.ok(/switch rejected/.test(failureLog), failureLog)
+  assert.ok(
+    failedMessages.some((message) => /no eligible session/.test(message)),
+    JSON.stringify(failedMessages),
+  )
+
+  // Reactive blocked switches (no fallback configured) show a notice but no resume trigger.
+  const none = await createHarness({ fallbacks: [["a/one", "a/two"]] })
+  await none.step("s1", ref("b/one"))
+  const noneMessages = await captureErrors(async () => {
+    await none.executionFailed("s1", LOCAL_ERROR)
+  })
+  assert.equal(none.switched.length, 0)
+  assert.equal(none.synthetic.length, 1, JSON.stringify(none.synthetic))
+  assertNotice(none.synthetic[0], "s1")
+  assert.match(none.synthetic[0].text, /no fallback model is configured after it/)
+  assert.equal(syntheticTriggers(none).length, 0)
+  assert.ok(noneMessages.some((message) => /no fallback model is configured after it/.test(message)))
 })
 
-test("a failed or missing transcript notice does not break fallback", async () => {
+test("a failed or missing synthetic notice or resume does not break fallback", async () => {
   const failing = await createHarness(
     { fallbacks: [["a/one", "a/two"]] },
     { syntheticError: "inbox unavailable" },
@@ -1495,8 +1601,39 @@ test("a failed or missing transcript notice does not break fallback", async () =
     assert.deepEqual(event.decision, { retry: true, delay: 0 })
   })
   assert.equal(failing.switched.length, 1)
-  assert.ok(messages.some((message) => /could not show fallback notice/.test(message)), JSON.stringify(messages))
+  assert.equal(failing.synthetic.length, 0)
   assert.ok(messages.some((message) => /switched session s1/.test(message)), JSON.stringify(messages))
+  assert.ok(
+    messages.some((message) => /could not show fallback notice in session s1/.test(message)),
+    JSON.stringify(messages),
+  )
+  assert.ok(
+    !messages.some((message) => /could not resume session/.test(message)),
+    JSON.stringify(messages),
+  )
+
+  // Reactive notice and resume failures are caught and logged; the switch still succeeds.
+  const reactive = await createHarness(
+    { fallbacks: [["a/one", "a/two"]] },
+    { syntheticError: "inbox unavailable" },
+  )
+  await reactive.step("s1", ref("a/one"))
+  const reactiveMessages = await captureErrors(async () => {
+    await reactive.executionFailed("s1", LOCAL_ERROR)
+  })
+  assert.equal(reactive.switched.length, 1)
+  assert.ok(
+    reactiveMessages.some((message) => /could not show fallback notice in session s1/.test(message)),
+    JSON.stringify(reactiveMessages),
+  )
+  assert.ok(
+    reactiveMessages.some((message) => /could not resume session s1 after model switch/.test(message)),
+    JSON.stringify(reactiveMessages),
+  )
+  assert.ok(
+    reactiveMessages.some((message) => /inbox unavailable/.test(message)),
+    JSON.stringify(reactiveMessages),
+  )
 
   const missing = await createHarness(
     { fallbacks: [["a/one", "a/two"]] },
@@ -1506,6 +1643,61 @@ test("a failed or missing transcript notice does not break fallback", async () =
   const event = await missing.retry({ decision: { retry: false } })
   assert.deepEqual(event.decision, { retry: true, delay: 0 })
   assert.equal(missing.switched.length, 1)
+
+  const missingReactive = await createHarness(
+    { fallbacks: [["a/one", "a/two"]] },
+    { noSynthetic: true },
+  )
+  await missingReactive.step("s1", ref("a/one"))
+  const missingMessages = await captureErrors(async () => {
+    await missingReactive.executionFailed("s1", LOCAL_ERROR)
+  })
+  assert.equal(missingReactive.switched.length, 1)
+  assert.ok(
+    missingMessages.some((message) => /could not resume session s1 after model switch/.test(message)),
+    JSON.stringify(missingMessages),
+  )
+  assert.ok(
+    !missingMessages.some((message) => /could not show fallback notice/.test(message)),
+    "missing session.synthetic should silently skip notices",
+  )
+})
+
+test("a rejected synthetic promise is caught and logged without breaking fallback", async () => {
+  const rejecting = await createHarness(
+    { fallbacks: [["a/one", "a/two"]] },
+    { synthetic: () => Promise.reject(new Error("inbox rejected")) },
+  )
+  await rejecting.step("s1", ref("a/one"))
+  const messages = await captureErrors(async () => {
+    const event = await rejecting.retry({ decision: { retry: false } })
+    assert.deepEqual(event.decision, { retry: true, delay: 0 })
+    await new Promise((resolve) => setImmediate(resolve))
+  })
+  assert.equal(rejecting.switched.length, 1)
+  assert.ok(
+    messages.some((message) => /could not show fallback notice in session s1: inbox rejected/.test(message)),
+    JSON.stringify(messages),
+  )
+
+  const reactive = await createHarness(
+    { fallbacks: [["a/one", "a/two"]] },
+    { synthetic: () => Promise.reject(new Error("inbox rejected")) },
+  )
+  await reactive.step("s1", ref("a/one"))
+  const reactiveMessages = await captureErrors(async () => {
+    await reactive.executionFailed("s1", LOCAL_ERROR)
+    await new Promise((resolve) => setImmediate(resolve))
+  })
+  assert.equal(reactive.switched.length, 1)
+  assert.ok(
+    reactiveMessages.some((message) => /could not show fallback notice in session s1: inbox rejected/.test(message)),
+    JSON.stringify(reactiveMessages),
+  )
+  assert.ok(
+    reactiveMessages.some((message) => /could not resume session s1 after model switch: inbox rejected/.test(message)),
+    JSON.stringify(reactiveMessages),
+  )
 })
 
 test("blocked fallbacks log the failure cause once per session/model/reason", async () => {
@@ -1616,7 +1808,9 @@ test("location-less reactive failures use session.location.directory with normal
   )
   await matching.executionFailed("s1", LOCAL_ERROR)
   assert.deepEqual(matching.switched, [{ sessionID: "s1", model: ref("a/two") }])
-  assert.equal(matching.synthetic.length, 1)
+  assert.equal(matching.synthetic.length, 2)
+  assertNotice(matching.synthetic[0], "s1")
+  assertResumeTrigger(matching.synthetic[1], "s1")
 })
 
 test("multiple plugin instances sharing an event bus handle location-less failures only in the owning directory", async () => {
@@ -1638,7 +1832,9 @@ test("multiple plugin instances sharing an event bus handle location-less failur
     await a.executionFailed("sA", GLOBAL_ERROR)
     assert.deepEqual(a.switched, [{ sessionID: "sA", model: ref("a/two") }])
     assert.equal(b.switched.length, 0)
-    assert.deepEqual(a.synthetic.map((item) => item.sessionID), ["sA"])
+    assert.deepEqual(a.synthetic.map((item) => item.sessionID), ["sA", "sA"])
+    assertNotice(a.synthetic[0], "sA")
+    assertResumeTrigger(a.synthetic[1], "sA")
     assert.equal(b.synthetic.length, 0)
 
     await a.executionFailed("sB", GLOBAL_ERROR)
@@ -1647,11 +1843,13 @@ test("multiple plugin instances sharing an event bus handle location-less failur
   assert.deepEqual(messages.filter((message) => !/switched session/.test(message)), [])
   assert.deepEqual(a.switched, [{ sessionID: "sA", model: ref("a/two") }])
   assert.deepEqual(b.switched, [{ sessionID: "sB", model: ref("a/two") }])
-  assert.deepEqual(a.synthetic.map((item) => item.sessionID), ["sA"])
-  assert.deepEqual(b.synthetic.map((item) => item.sessionID), ["sB"])
+  assert.deepEqual(a.synthetic.map((item) => item.sessionID), ["sA", "sA"])
+  assert.deepEqual(b.synthetic.map((item) => item.sessionID), ["sB", "sB"])
+  assertResumeTrigger(a.synthetic[1], "sA")
+  assertResumeTrigger(b.synthetic[1], "sB")
 })
 
-test("stale sibling execution failures after a global switch do not cascade or notify again", async () => {
+test("stale sibling execution failures after a global switch do not cascade or log again", async () => {
   const h = await createHarness(
     { fallbacks: [["a/one", "a/two", "a/three"]] },
     { sessions: [{ id: "r1" }, { id: "c1", parentID: "r1" }] },
@@ -1664,10 +1862,19 @@ test("stale sibling execution failures after a global switch do not cascade or n
     h.switched.map((item) => `${item.sessionID}:${item.model.id}`).sort(),
     ["c1:two", "r1:two"],
   )
-  assert.deepEqual(h.synthetic.map((item) => item.sessionID).sort(), ["c1", "r1"])
+  assert.equal(h.synthetic.length, 3)
+  assert.deepEqual(
+    syntheticNotices(h).map((item) => item.sessionID).sort(),
+    ["c1", "r1"],
+  )
+  assert.deepEqual(
+    syntheticTriggers(h).map((item) => item.sessionID),
+    ["c1"],
+  )
+  for (const notice of syntheticNotices(h)) assertNotice(notice, notice.sessionID)
 
   // Same failure wave: r1's old in-flight execution on a/one fails after the
-  // switch. It must be ignored silently: no switch, notice or warning.
+  // switch. It must be ignored silently: no switch, notice, log, warning or resume.
   const messages = await captureErrors(async () => {
     await h.executionFailed("r1", GLOBAL_ERROR)
   })
@@ -1676,7 +1883,15 @@ test("stale sibling execution failures after a global switch do not cascade or n
     h.switched.map((item) => `${item.sessionID}:${item.model.id}`).sort(),
     ["c1:two", "r1:two"],
   )
-  assert.deepEqual(h.synthetic.map((item) => item.sessionID).sort(), ["c1", "r1"])
+  assert.equal(h.synthetic.length, 3)
+  assert.deepEqual(
+    syntheticNotices(h).map((item) => item.sessionID).sort(),
+    ["c1", "r1"],
+  )
+  assert.deepEqual(
+    syntheticTriggers(h).map((item) => item.sessionID),
+    ["c1"],
+  )
 })
 
 test("a genuine failure of a new execution on the target continues the fallback chain", async () => {
@@ -1700,7 +1915,19 @@ test("a genuine failure of a new execution on the target continues the fallback 
     h.switched.map((item) => `${item.sessionID}:${item.model.providerID}/${item.model.id}`).sort(),
     ["c1:a/two", "r1:a/two", "r1:b/one"],
   )
-  assert.equal(h.synthetic.length, 3)
+  // Three notices (r1 + c1 from the global switch, r1 from its new failure)
+  // and two resumes (c1 and r1).
+  assert.equal(h.synthetic.length, 5)
+  assert.equal(syntheticNotices(h).length, 3)
+  assert.deepEqual(
+    syntheticNotices(h).map((item) => item.sessionID).sort(),
+    ["c1", "r1", "r1"],
+  )
+  assert.equal(syntheticTriggers(h).length, 2)
+  assert.deepEqual(
+    syntheticTriggers(h).map((item) => item.sessionID),
+    ["c1", "r1"],
+  )
 
   // The failed session itself keeps walking on subsequent failures too.
   await h.executionFailed("r1", LOCAL_ERROR)
@@ -1708,39 +1935,61 @@ test("a genuine failure of a new execution on the target continues the fallback 
     h.switched.map((item) => `${item.sessionID}:${item.model.providerID}/${item.model.id}`).sort(),
     ["c1:a/two", "r1:a/two", "r1:b/one", "r1:c/one"],
   )
-  assert.equal(h.synthetic.length, 4)
+  assert.equal(h.synthetic.length, 7)
+  assert.equal(syntheticNotices(h).length, 4)
+  assert.equal(syntheticTriggers(h).length, 3)
+  assert.deepEqual(
+    syntheticTriggers(h).map((item) => item.sessionID),
+    ["c1", "r1", "r1"],
+  )
 })
 
-test("a session notice that never resolves does not block switches or later events", async () => {
-  const notices = []
+test("a synthetic call that never resolves does not block retries or later events", async () => {
+  const calls = []
   const h = await createHarness(
-    { fallbacks: [["a/one", "a/two", "a/three"]] },
+    { fallbacks: [["a/one", "a/two", "a/three", "d/one"]] },
     {
       sessions: [{ id: "s1" }],
       synthetic: (input) => {
-        notices.push(input)
+        calls.push(input)
         return new Promise(() => {})
       },
     },
   )
   await h.step("s1", ref("a/one"))
 
+  // The retry hook path switches and shows one notice, fire-and-forget.
   const event = await withTimeout(
     h.retry({ decision: { retry: false } }),
     500,
-    "retry hook was blocked by the session notice",
+    "retry hook was blocked by the session synthetic call",
   )
   assert.deepEqual(event.decision, { retry: true, delay: 0 })
   assert.deepEqual(h.switched, [{ sessionID: "s1", model: ref("a/two") }])
-  assert.equal(notices.length, 1)
+  assert.equal(calls.length, 1)
+  assertNotice(calls[0], "s1")
+
+  // The reactive path calls synthetic for the notice and the resume trigger but
+  // is fire-and-forget: never-resolving promises must not block later events.
+  await withTimeout(
+    h.executionFailed("s1", LOCAL_ERROR),
+    500,
+    "event loop was blocked by the synthetic resume call",
+  )
+  assert.deepEqual(h.switched.map((item) => item.model), [ref("a/two"), ref("a/three")])
+  assert.equal(calls.length, 3)
+  assertNotice(calls[1], "s1")
+  assertResumeTrigger(calls[2], "s1")
 
   await withTimeout(
     h.executionFailed("s1", LOCAL_ERROR),
     500,
-    "event loop was blocked by the session notice",
+    "event loop was blocked by an earlier synthetic resume call",
   )
-  assert.deepEqual(h.switched.map((item) => item.model), [ref("a/two"), ref("a/three")])
-  assert.equal(notices.length, 2)
+  assert.deepEqual(h.switched.map((item) => item.model), [ref("a/two"), ref("a/three"), ref("d/one")])
+  assert.equal(calls.length, 5)
+  assertNotice(calls[3], "s1")
+  assertResumeTrigger(calls[4], "s1")
 })
 
 test("duplicate event IDs are ignored", async () => {
@@ -1759,7 +2008,9 @@ test("duplicate event IDs are ignored", async () => {
   await h.emit(event)
 
   assert.deepEqual(h.switched, [{ sessionID: "s1", model: ref("a/two") }])
-  assert.equal(h.synthetic.length, 1)
+  assert.equal(h.synthetic.length, 2)
+  assertNotice(h.synthetic[0], "s1")
+  assertResumeTrigger(h.synthetic[1], "s1")
 })
 
 test("session.deleted clears the tracked working model", async () => {
@@ -1840,14 +2091,91 @@ test("missing event API logs a warning but the retry hook still intercepts failu
   )
 })
 
-test("cleanup stops the event subscription and disposes the retry hook", async () => {
+test("the context hook removes only the resume trigger and keeps notices", async () => {
+  const h = await createHarness({ fallbacks: [["a/one", "a/two"]] })
+  const contextHook = h.hooks.get("context")
+  assert.equal(typeof contextHook, "function")
+
+  const trigger = {
+    role: "user",
+    content: "[model-fallback] resume",
+    metadata: { "model-fallback": { trigger: true } },
+  }
+  const notice = {
+    role: "user",
+    content: "model-fallback: switched session s1 from a/one to a/two",
+    metadata: { "model-fallback": { notice: true } },
+  }
+  const nonTriggerFlag = {
+    role: "user",
+    content: "keep me",
+    metadata: { "model-fallback": { trigger: false } },
+  }
+  const otherPluginTrigger = {
+    role: "user",
+    content: "abort-confirm resume",
+    metadata: { "abort-confirm": { trigger: true } },
+  }
+  const plain = { role: "user", content: "hello" }
+
+  const event = {
+    sessionID: "s1",
+    messages: [trigger, notice, plain, nonTriggerFlag, otherPluginTrigger],
+  }
+  await contextHook(event)
+  assert.deepEqual(event.messages, [notice, plain, nonTriggerFlag, otherPluginTrigger])
+
+  // Without a trigger the messages array is left untouched.
+  const untouched = { sessionID: "s1", messages: [notice, plain, otherPluginTrigger] }
+  const originalMessages = untouched.messages
+  await contextHook(untouched)
+  assert.equal(untouched.messages, originalMessages)
+  assert.deepEqual(untouched.messages, [notice, plain, otherPluginTrigger])
+})
+
+test("reactive fallback shows a notice but does not resume an archived failed session", async () => {
+  const h = await createHarness(
+    { fallbacks: [["a/one", "a/two"]] },
+    { sessions: [{ id: "s1", time: { archived: 123 } }] },
+  )
+  await h.step("s1", ref("a/one"))
+  const messages = await captureErrors(async () => {
+    await h.executionFailed("s1", LOCAL_ERROR)
+  })
+  assert.equal(h.switched.length, 0)
+  assert.equal(h.synthetic.length, 1, JSON.stringify(h.synthetic))
+  assertNotice(h.synthetic[0], "s1")
+  assert.equal(syntheticTriggers(h).length, 0)
+  assert.ok(messages.some((message) => /no eligible session/.test(message)), JSON.stringify(messages))
+})
+
+test("reactive fallback shows notices but does not resume when the switch fails", async () => {
+  const h = await createHarness(
+    { fallbacks: [["a/one", "a/two"]] },
+    { switchError: "switch rejected" },
+  )
+  await h.step("s1", ref("a/one"))
+  const messages = await captureErrors(async () => {
+    await h.executionFailed("s1", LOCAL_ERROR)
+  })
+  assert.equal(h.switched.length, 0)
+  assert.equal(h.synthetic.length, 2, JSON.stringify(h.synthetic))
+  for (const notice of h.synthetic) assertNotice(notice, "s1")
+  assert.ok(h.synthetic.some((item) => /failed to switch session s1/.test(item.text)))
+  assert.ok(h.synthetic.some((item) => /no eligible session/.test(item.text)))
+  assert.equal(syntheticTriggers(h).length, 0)
+  assert.ok(messages.some((message) => /failed to switch session s1/.test(message)), JSON.stringify(messages))
+})
+
+test("cleanup stops the event subscription and disposes the retry and context hooks", async () => {
   const h = await createHarness({ fallbacks: [["a/one", "a/two"]] })
 
   await h.cleanup()
 
-  assert.deepEqual(h.disposed, ["retry"])
+  assert.deepEqual(h.disposed, ["retry", "context"])
   assert.equal(h.bus.signal?.aborted, true)
   assert.equal(h.hooks.has("retry"), false)
+  assert.equal(h.hooks.has("context"), false)
 
   // Events and retries after cleanup are not handled.
   await h.step("s1", ref("a/one"))
