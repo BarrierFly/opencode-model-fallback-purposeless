@@ -1,6 +1,6 @@
 {
   "name": "opencode-model-fallback",
-  "version": "2.4.0",
+  "version": "2.5.0",
   "description": "Model fallback chains for OpenCode V2 with failure-aware agent/session model switching.",
   "type": "module",
   "exports": {

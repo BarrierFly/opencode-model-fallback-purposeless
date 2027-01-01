@@ -30,6 +30,11 @@
  *   synthetic `[model-fallback] resume` message so the host starts a new
  *   execution on the new model. A `context` hook strips that trigger message
  *   from the model request; the model never sees it.
+ * - A provider-wide switch moves sibling sessions too, but only the failed
+ *   session gets that trigger. A sibling that had a request in flight on the
+ *   old model is resumed the same way, under the same claim, when that
+ *   execution fails: nothing else wakes it, so leaving it alone would strand
+ *   it on a failed execution while its parent waits for a report.
  * - Failures are classified by scope. Request/context-local failures (rate
  *   limits, content filters, invalid requests/outputs, timeouts) switch only
  *   the failed agent's session. Provider-wide failures (no route, transport,
@@ -709,8 +714,11 @@ export default Plugin.define({
 
     /**
      * Determine which model a failed execution was using. The working model
-     * tracked from step/retry events is authoritative; when nothing is tracked
-     * fall back to the session's explicit or agent-configured model.
+     * tracked from step/retry events is authoritative; a session a global
+     * fallback switched before it was ever tracked was last seen on the model
+     * recorded with that switch, not on the one it designates now. Only when
+     * neither is known does the session's explicit or agent-configured model
+     * stand in.
      */
     async function resolveExecutionFailedModel(
       sessionID: string,
@@ -718,6 +726,9 @@ export default Plugin.define({
     ): Promise<ModelRef | undefined> {
       const tracked = workingModels.get(sessionID)
       if (tracked) return tracked
+
+      const pending = switchedAway.get(sessionID)
+      if (pending) return pending.from
 
       const current = session ?? (await getSession(sessionID))
       if (!current) return undefined
@@ -731,24 +742,82 @@ export default Plugin.define({
     }
 
     /**
-     * A reactive failure is stale when its execution started on a model the
-     * session has already been switched away from: either the switch is still
-     * pending (no step/retry seen on the target yet) or the session's current
-     * explicit/designated model already differs from the failed model.
+     * Whether a reactive failure belongs to an execution that started before
+     * the session was switched off the failed model, and whose switch it was.
+     *
+     * - `own`: an earlier provider-wide fallback of this plugin switched the
+     *   session to `to`, and no step has run on the target yet.
+     * - `other`: the session's explicit or designated model differs from the
+     *   failed model for some other reason (a manual switch, a plugin instance
+     *   reloaded since, another plugin).
+     *
+     * Either way the failure must not push the already-switched session down
+     * the chain again; only an own switch is this plugin's to recover from.
      */
-    async function isStaleExecutionFailure(
+    async function classifyStaleExecutionFailure(
       sessionID: string,
       session: SessionLike | undefined,
       failed: ModelRef,
-    ): Promise<boolean> {
+    ): Promise<{ kind: "own"; to: ModelRef } | { kind: "other" } | undefined> {
       const pending = switchedAway.get(sessionID)
-      if (pending && sameRef(pending.from, failed) && !sameRef(pending.to, failed)) return true
-
-      if (!session) return false
+      if (pending && sameRef(pending.from, failed) && !sameRef(pending.to, failed)) {
+        return { kind: "own", to: pending.to }
+      }
+      if (!session) return undefined
       let agentModels: ReadonlyMap<string, ModelRef> | undefined
       if (typeof session.agent === "string") agentModels = await loadAgentModels()
       const designated = designatedModel(session, agentModels ?? new Map())
-      return designated !== undefined && !sameRef(designated, failed)
+      return designated !== undefined && !sameRef(designated, failed) ? { kind: "other" } : undefined
+    }
+
+    /**
+     * Resume a session that an earlier provider-wide fallback switched to
+     * `to` while it had a request in flight on `from`, now that the execution
+     * of that request has failed. Nothing else wakes it: OpenCode does not
+     * retry an execution that already failed, and the trigger sent for the
+     * session whose failure caused the switch belongs to that session only.
+     *
+     * The session is resumed on the model it was switched to, under the same
+     * claim the reactive path publishes for any resumed session, so peer
+     * plugins treat it as taken over. It is left alone when it was archived or
+     * moved to yet another model since the switch: then whoever did that is
+     * handling it. The switch is no longer pending either way, so a repeated
+     * delivery of the same failure cannot resume the session twice.
+     */
+    async function resumeSwitchedSession(input: {
+      sessionID: string
+      session: SessionLike | undefined
+      from: ModelRef
+      to: ModelRef
+      error: unknown
+      source: FallbackSource
+    }): Promise<void> {
+      const { sessionID, session, from, to, error, source } = input
+      switchedAway.delete(sessionID)
+
+      const current = toRef(session?.model)
+      if (session === undefined || session.time?.archived) return
+      if (current === undefined || !sameRef(current, to)) {
+        const moved = current ? formatRef(current) : "no explicit model"
+        console.error(
+          `model-fallback: not resuming session ${sessionID} after the earlier switch from ${formatRef(from)} to ${formatRef(to)}: it now uses ${moved}; failure: ${failureText(error).stderr} (via ${sourceLabel(source)})`,
+        )
+        return
+      }
+
+      // Tell peer plugins the failure is being handled before anything is sent.
+      writeClaim(sessionID, session, "switching")
+      const message = decisionMessage(
+        source,
+        (f, transcript) =>
+          transcript
+            ? `model-fallback: resumed on ${formatRef(to)} after the earlier switch from ${formatRef(from)}; failure: ${f}`
+            : `model-fallback: resuming session ${sessionID} on ${formatRef(to)} after the earlier switch from ${formatRef(from)}; failure: ${f}`,
+        failureText(error, failureScope(error)),
+      )
+      console.error(message.stderr)
+      showInSession(sessionID, message.transcript)
+      resumeAfterSwitch(sessionID)
     }
 
     // ---------------------------------------------------------------------
@@ -1003,7 +1072,12 @@ export default Plugin.define({
 
           // A failure from an execution that started before an earlier switch
           // must not push the already-switched session down the chain again.
-          if (await isStaleExecutionFailure(sessionID, session, failed)) return
+          const stale = await classifyStaleExecutionFailure(sessionID, session, failed)
+          if (stale?.kind === "other") return
+          if (stale?.kind === "own") {
+            await resumeSwitchedSession({ sessionID, session, from: failed, to: stale.to, error, source })
+            return
+          }
 
           // Tell peer plugins that a fallback decision is in flight before any
           // work is done, so they can hold their dialog meanwhile.

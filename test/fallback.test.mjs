@@ -184,6 +184,9 @@ async function createHarness(options = {}, testOptions = {}) {
       switchModel: async (input) => {
         if (testOptions.switchError) throw new Error(testOptions.switchError)
         switched.push(input)
+        // Like the host, a switch changes the session's explicit model.
+        const session = sessions.get(input.sessionID)
+        if (session) session.model = { ...input.model }
       },
       synthetic: testOptions.noSynthetic
         ? undefined
@@ -1795,6 +1798,34 @@ test("a rejected synthetic promise is caught and logged without breaking fallbac
   )
 })
 
+test("a sibling resume that cannot be sent is logged and still publishes its claim", async () => {
+  const h = await createHarness(
+    { fallbacks: [["a/one", "a/two"]] },
+    { sessions: [{ id: "r1" }, { id: "c1", parentID: "r1" }], syntheticError: "inbox unavailable" },
+  )
+  await h.step("r1", ref("a/one"))
+  await h.step("c1", ref("a/one"))
+  await captureErrors(async () => {
+    await h.executionFailed("c1", GLOBAL_ERROR)
+  })
+
+  const messages = await captureErrors(async () => {
+    await h.executionFailed("r1", GLOBAL_ERROR)
+    await new Promise((resolve) => setImmediate(resolve))
+  })
+  assert.ok(
+    messages.some((message) => /could not resume session r1 after model switch: inbox unavailable/.test(message)),
+    JSON.stringify(messages),
+  )
+  // The claim was published before the send: abort-confirm waits on it and,
+  // with no execution arriving, asks once it expires instead of staying silent.
+  assert.deepEqual(
+    h.metadataUpdates.map((item) => `${item.sessionID}:${item.metadata["model-fallback"].claim.state}`),
+    ["c1:switching", "c1:switching", "r1:switching"],
+  )
+  assert.equal(h.switched.length, 2)
+})
+
 test("blocked fallbacks log the failure cause once per session/model/reason", async () => {
   // No fallback configured for the failed model.
   const h = await createHarness({ fallbacks: [["a/one", "a/two"]] })
@@ -1971,7 +2002,7 @@ test("multiple plugin instances sharing an event bus handle location-less failur
   assertResumeTrigger(b.synthetic[1], "sB")
 })
 
-test("stale sibling execution failures after a global switch do not cascade or log again", async () => {
+test("a sibling whose old execution fails after a global switch is resumed on the target, not dropped", async () => {
   const h = await createHarness(
     { fallbacks: [["a/one", "a/two", "a/three"]] },
     { sessions: [{ id: "r1" }, { id: "c1", parentID: "r1" }] },
@@ -1996,23 +2027,150 @@ test("stale sibling execution failures after a global switch do not cascade or l
   for (const notice of syntheticNotices(h)) assertNotice(notice, notice.sessionID)
 
   // Same failure wave: r1's old in-flight execution on a/one fails after the
-  // switch. It must be ignored silently: no switch, notice, log, warning or resume.
+  // switch. r1 already designates the target, so nothing is switched again;
+  // but its execution is over and nothing else would wake it, so it is resumed
+  // on the target under a claim, exactly like the session whose failure caused
+  // the switch.
   const messages = await captureErrors(async () => {
     await h.executionFailed("r1", GLOBAL_ERROR)
   })
-  assert.deepEqual(messages, [])
   assert.deepEqual(
     h.switched.map((item) => `${item.sessionID}:${item.model.id}`).sort(),
     ["c1:two", "r1:two"],
   )
-  assert.equal(h.synthetic.length, 2)
+  const resumed = messages.filter((message) => /resuming session r1 on a\/two after the earlier switch from a\/one/.test(message))
+  assert.equal(resumed.length, 1, `expected one resume log, got: ${JSON.stringify(messages)}`)
+  assert.match(resumed[0], /provider\.no-route/)
+  assert.match(resumed[0], /\[scope global\]/)
+  assert.match(resumed[0], /\(via execution\.failed\)$/)
+  assert.equal(h.synthetic.length, 4, JSON.stringify(h.synthetic))
   assert.deepEqual(
-    syntheticNotices(h).map((item) => item.sessionID),
-    ["c1"],
+    syntheticNotices(h).map((item) => item.sessionID).sort(),
+    ["c1", "r1"],
+  )
+  const notice = syntheticNotices(h).find((item) => item.sessionID === "r1")
+  assert.match(notice.text, /resumed on a\/two after the earlier switch from a\/one/)
+  assert.doesNotMatch(notice.text, /session r1/)
+  assert.ok(/provider\.no-route/.test(notice.text))
+  assert.ok(/\(via execution\.failed\)$/.test(notice.text))
+  assert.deepEqual(
+    syntheticTriggers(h).map((item) => item.sessionID).sort(),
+    ["c1", "r1"],
+  )
+  assertResumeTrigger(syntheticTriggers(h).find((item) => item.sessionID === "r1"), "r1")
+  assert.deepEqual(
+    h.metadataUpdates.map((item) => `${item.sessionID}:${item.metadata["model-fallback"].claim.state}`),
+    ["c1:switching", "c1:switching", "r1:switching"],
+  )
+
+  // The switch is no longer pending: a repeated delivery of the same failure
+  // must not resume r1 a second time, and logs nothing.
+  const repeated = await captureErrors(async () => {
+    await h.executionFailed("r1", GLOBAL_ERROR)
+  })
+  assert.deepEqual(repeated, [])
+  assert.equal(h.synthetic.length, 4)
+
+  // r1 runs on the target and really fails there: that is a new failure and
+  // walks on, like any other.
+  await h.step("r1", ref("a/two"))
+  await h.executionFailed("r1", LOCAL_ERROR)
+  assert.deepEqual(
+    h.switched.map((item) => `${item.sessionID}:${item.model.id}`).sort(),
+    ["c1:two", "r1:three", "r1:two"],
   )
   assert.deepEqual(
     syntheticTriggers(h).map((item) => item.sessionID),
-    ["c1"],
+    ["c1", "r1", "r1"],
+  )
+})
+
+test("a resumed sibling is left alone when it was archived or moved to another model since the switch", async () => {
+  const archived = await createHarness(
+    { fallbacks: [["a/one", "a/two"]] },
+    { sessions: [{ id: "r1" }, { id: "c1", parentID: "r1" }] },
+  )
+  await archived.step("r1", ref("a/one"))
+  await archived.step("c1", ref("a/one"))
+  await archived.executionFailed("c1", GLOBAL_ERROR)
+  archived.sessions.get("r1").time = { archived: 123 }
+  const archivedMessages = await captureErrors(async () => {
+    await archived.executionFailed("r1", GLOBAL_ERROR)
+  })
+  assert.deepEqual(archivedMessages, [])
+  assert.deepEqual(
+    archived.synthetic.map((item) => item.sessionID),
+    ["c1", "c1"],
+    "the archived sibling gets neither a notice nor a trigger",
+  )
+  assert.deepEqual(
+    archived.metadataUpdates.map((item) => item.sessionID),
+    ["c1", "c1"],
+    "and no claim",
+  )
+
+  const moved = await createHarness(
+    { fallbacks: [["a/one", "a/two", "a/three"]] },
+    { sessions: [{ id: "r1" }, { id: "c1", parentID: "r1" }] },
+  )
+  await moved.step("r1", ref("a/one"))
+  await moved.step("c1", ref("a/one"))
+  await moved.executionFailed("c1", GLOBAL_ERROR)
+  // The user moves the sibling elsewhere while its old request is in flight.
+  moved.sessions.get("r1").model = ref("b/other")
+  const movedMessages = await captureErrors(async () => {
+    await moved.executionFailed("r1", GLOBAL_ERROR)
+  })
+  const skipped = movedMessages.filter((message) => /not resuming session r1/.test(message))
+  assert.equal(skipped.length, 1, JSON.stringify(movedMessages))
+  assert.match(skipped[0], /it now uses b\/other/)
+  assert.match(skipped[0], /after the earlier switch from a\/one to a\/two/)
+  assert.deepEqual(
+    moved.switched.map((item) => `${item.sessionID}:${item.model.id}`).sort(),
+    ["c1:two", "r1:two"],
+    "the sibling's own choice is not switched",
+  )
+  assert.deepEqual(
+    moved.synthetic.map((item) => item.sessionID),
+    ["c1", "c1"],
+  )
+  assert.deepEqual(
+    moved.metadataUpdates.map((item) => item.sessionID),
+    ["c1", "c1"],
+  )
+})
+
+test("a sibling switched before it was ever tracked is resumed from the model it was switched away from", async () => {
+  // r1 has not emitted a step event since the plugin loaded, so the global
+  // switch that moves it qualifies it by its explicit model alone.
+  const h = await createHarness(
+    { fallbacks: [["a/one", "a/two", "a/three"]] },
+    { sessions: [{ id: "r1", model: ref("a/one") }, { id: "c1", parentID: "r1" }] },
+  )
+  await h.step("c1", ref("a/one"))
+  await h.executionFailed("c1", GLOBAL_ERROR)
+  assert.deepEqual(
+    h.switched.map((item) => `${item.sessionID}:${item.model.id}`).sort(),
+    ["c1:two", "r1:two"],
+  )
+
+  // r1's old execution on a/one fails. Its failure must be attributed to
+  // a/one (the model recorded with the switch), not to the a/two it designates
+  // now; otherwise the whole tree would cascade to a/three.
+  const messages = await captureErrors(async () => {
+    await h.executionFailed("r1", GLOBAL_ERROR)
+  })
+  assert.deepEqual(
+    h.switched.map((item) => `${item.sessionID}:${item.model.id}`).sort(),
+    ["c1:two", "r1:two"],
+  )
+  assert.ok(
+    messages.some((message) => /resuming session r1 on a\/two after the earlier switch from a\/one/.test(message)),
+    JSON.stringify(messages),
+  )
+  assert.deepEqual(
+    syntheticTriggers(h).map((item) => item.sessionID).sort(),
+    ["c1", "r1"],
   )
 })
 
@@ -2025,9 +2183,17 @@ test("a genuine failure of a new execution on the target continues the fallback 
   await h.step("c1", ref("a/one"))
   await h.executionFailed("c1", GLOBAL_ERROR)
 
-  // Old execution event from the pre-switch model is ignored.
-  await h.executionFailed("r1", GLOBAL_ERROR)
+  // r1's old execution event from the pre-switch model is stale: r1 is already
+  // on the target, so nothing is switched, but the dead execution is resumed.
+  await captureErrors(async () => {
+    await h.executionFailed("r1", GLOBAL_ERROR)
+  })
   assert.equal(h.switched.length, 2)
+  assert.equal(h.synthetic.length, 4)
+  assert.deepEqual(
+    syntheticTriggers(h).map((item) => item.sessionID).sort(),
+    ["c1", "r1"],
+  )
 
   // r1 actually starts a new execution on the target a/two and fails: it walks
   // on to b/one (local scope switches only the failed session).
@@ -2037,18 +2203,17 @@ test("a genuine failure of a new execution on the target continues the fallback 
     h.switched.map((item) => `${item.sessionID}:${item.model.providerID}/${item.model.id}`).sort(),
     ["c1:a/two", "r1:a/two", "r1:b/one"],
   )
-  // Two notices (c1 from the global switch, r1 from its new failure) and two
-  // resumes (c1 and r1).
-  assert.equal(h.synthetic.length, 4)
-  assert.equal(syntheticNotices(h).length, 2)
+  // Notices: c1's switch, r1's resume, r1's new failure. Triggers: c1, r1 (resume), r1.
+  assert.equal(h.synthetic.length, 6)
+  assert.equal(syntheticNotices(h).length, 3)
   assert.deepEqual(
     syntheticNotices(h).map((item) => item.sessionID).sort(),
-    ["c1", "r1"],
+    ["c1", "r1", "r1"],
   )
-  assert.equal(syntheticTriggers(h).length, 2)
+  assert.equal(syntheticTriggers(h).length, 3)
   assert.deepEqual(
     syntheticTriggers(h).map((item) => item.sessionID),
-    ["c1", "r1"],
+    ["c1", "r1", "r1"],
   )
 
   // The failed session itself keeps walking on subsequent failures too.
@@ -2057,12 +2222,12 @@ test("a genuine failure of a new execution on the target continues the fallback 
     h.switched.map((item) => `${item.sessionID}:${item.model.providerID}/${item.model.id}`).sort(),
     ["c1:a/two", "r1:a/two", "r1:b/one", "r1:c/one"],
   )
-  assert.equal(h.synthetic.length, 6)
-  assert.equal(syntheticNotices(h).length, 3)
-  assert.equal(syntheticTriggers(h).length, 3)
+  assert.equal(h.synthetic.length, 8)
+  assert.equal(syntheticNotices(h).length, 4)
+  assert.equal(syntheticTriggers(h).length, 4)
   assert.deepEqual(
     syntheticTriggers(h).map((item) => item.sessionID),
-    ["c1", "r1", "r1"],
+    ["c1", "r1", "r1", "r1"],
   )
 })
 
@@ -2527,7 +2692,7 @@ test("reactive fallback writes a declined claim when the fallback cannot continu
   assert.equal(failing.metadataUpdates[1].metadata["model-fallback"].claim.state, "declined")
 })
 
-test("stale failures do not write a claim", async () => {
+test("a session this plugin switched publishes a switching claim when its old execution fails; a foreign stale failure writes none", async () => {
   const h = await createHarness(
     { fallbacks: [["a/one", "a/two", "a/three"]] },
     { sessions: [{ id: "r1" }, { id: "c1", parentID: "r1" }] },
@@ -2536,15 +2701,32 @@ test("stale failures do not write a claim", async () => {
   await h.step("c1", ref("a/one"))
   await h.executionFailed("c1", GLOBAL_ERROR)
   assert.deepEqual(
-    h.metadataUpdates.map((item) => item.sessionID),
-    ["c1", "c1"],
+    h.metadataUpdates.map((item) => `${item.sessionID}:${item.metadata["model-fallback"].claim.state}`),
+    ["c1:switching", "c1:switching"],
   )
 
+  // r1 was switched by the same global fallback and is resumed on its failure:
+  // the claim tells abort-confirm the failure is handled.
   await h.executionFailed("r1", GLOBAL_ERROR)
   assert.deepEqual(
-    h.metadataUpdates.map((item) => item.sessionID),
-    ["c1", "c1"],
+    h.metadataUpdates.map((item) => `${item.sessionID}:${item.metadata["model-fallback"].claim.state}`),
+    ["c1:switching", "c1:switching", "r1:switching"],
   )
+
+  // A session whose model was changed by someone else (a manual switch), with
+  // no switch of ours pending, is not ours to resume or to vouch for.
+  const foreign = await createHarness(
+    { fallbacks: [["a/one", "a/two"]] },
+    { sessions: [{ id: "s1", model: ref("b/other") }] },
+  )
+  await foreign.step("s1", ref("a/one"))
+  const messages = await captureErrors(async () => {
+    await foreign.executionFailed("s1", GLOBAL_ERROR)
+  })
+  assert.deepEqual(messages, [])
+  assert.equal(foreign.switched.length, 0)
+  assert.equal(foreign.synthetic.length, 0)
+  assert.equal(foreign.metadataUpdates.length, 0)
 })
 
 test("a failing claim write is logged and never blocks reactive fallback", async () => {
